@@ -108,8 +108,10 @@ jobs:
       - name: End to end through vhci-hcd
         if: steps.vhci.outputs.loaded == 'true'
         run: |
-          cargo test -p airhand-dock --test vhci_e2e --no-run
-          bin="$(ls -t target/debug/deps/vhci_e2e-* | grep -v '\.d$' | head -n1)"
+          # The test binary's path, from cargo itself (its directory layout changes between releases)
+          bin="$(cargo test -p airhand-dock --test vhci_e2e --no-run --message-format=json \
+            | grep -o '"executable":"[^"]*"' | tail -n1 | cut -d'"' -f4)"
+          echo "test binary: $bin"
           sudo "$bin" --ignored --nocapture --test-threads=1
           # The C demo through the native backend (needs root to attach)
           sudo LD_LIBRARY_PATH=target/release target/c/x360_so
