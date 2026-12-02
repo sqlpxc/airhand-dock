@@ -59,22 +59,15 @@ mod imp {
 
     /// Side-effect-free availability check.
     pub(crate) fn probe() -> BackendStatus {
-        let mut status = BackendStatus { kind: BackendKind::UsbipWin2, available: false, driver: None, problem: None };
+        let kind = BackendKind::UsbipWin2;
         match Vhci::open() {
-            Ok(vhci) => {
-                status.available = true;
-                status.driver = Some(format!("usbip-win2 ({} request layout)", vhci.layout_name()));
-            }
+            Ok(vhci) => BackendStatus::available(kind, format!("usbip-win2 ({} request layout)", vhci.layout_name())),
             Err(e) if e.kind() == ErrorKind::DriverIncompatible => match usbip_exe::find() {
-                Some(exe) => {
-                    status.available = true;
-                    status.driver = Some(format!("usbip-win2 through {}", exe.display()));
-                }
-                None => status.problem = Some(format!("{e}, and usbip.exe was not found")),
+                Some(exe) => BackendStatus::available(kind, format!("usbip-win2 through {}", exe.display())),
+                None => BackendStatus::unavailable(kind, e.kind(), format!("{e}, and usbip.exe was not found")),
             },
-            Err(e) => status.problem = Some(e.to_string()),
+            Err(e) => BackendStatus::unavailable(kind, e.kind(), e.to_string()),
         }
-        status
     }
 
     impl UsbipWin2 {

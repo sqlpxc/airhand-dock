@@ -2,7 +2,7 @@
  * airhand-dock C API
  *
  * Virtual USB devices served over USB/IP and attached by usbip-win2 (Windows) or vhci-hcd
- * (Linux). Link against airhand_dock.dll (import library airhand_dock.dll.lib) or
+ * (Linux; without root, devices with a built-in driver are exposed through uinput). Link against airhand_dock.dll (import library airhand_dock.dll.lib) or
  * libairhand_dock.so; or statically against airhand_dock.lib / libairhand_dock.a, which also
  * needs the system libraries listed in the README ("C API").
  *
@@ -37,9 +37,9 @@ extern "C" {
 /* Result codes. */
 #define AHD_OK 0
 #define AHD_E_INVALID_ARGUMENT -1
-#define AHD_E_BACKEND_UNAVAILABLE -2  /* usbip-win2 not installed / vhci-hcd not loaded */
+#define AHD_E_BACKEND_UNAVAILABLE -2  /* usbip-win2 not installed / vhci-hcd or uinput not loaded */
 #define AHD_E_DRIVER_INCOMPATIBLE -3  /* unknown usbip-win2 release and no usbip.exe */
-#define AHD_E_PERMISSION_DENIED -4    /* e.g. vhci-hcd needs root */
+#define AHD_E_PERMISSION_DENIED -4    /* e.g. vhci-hcd needs root, /dev/uinput not accessible */
 #define AHD_E_ATTACH_FAILED -5
 #define AHD_E_TIMEOUT -6
 #define AHD_E_IO -7
@@ -49,10 +49,11 @@ extern "C" {
 #define AHD_E_PANIC -100              /* internal error; the handle should be closed */
 
 /* Backends. */
-#define AHD_BACKEND_AUTO 0       /* usbip-win2 on Windows, vhci-hcd on Linux */
+#define AHD_BACKEND_AUTO 0       /* usbip-win2 on Windows; vhci-hcd (root) or else uinput on Linux */
 #define AHD_BACKEND_USBIP_WIN2 1
 #define AHD_BACKEND_VHCI_HCD 2
 #define AHD_BACKEND_EXPORT 3     /* USB/IP server only, attach with `usbip attach` */
+#define AHD_BACKEND_UINPUT 4     /* Linux without root: Xbox 360 controllers through /dev/uinput */
 
 typedef struct ahd_dock ahd_dock;
 typedef struct ahd_x360 ahd_x360;
@@ -76,7 +77,8 @@ typedef struct ahd_status {
     uint32_t struct_size;
     uint32_t backend;      /* the backend checked, AHD_BACKEND_AUTO resolved */
     uint8_t available;     /* 1 if a dock with this backend can be opened */
-    uint8_t reserved[3];
+    uint8_t reason;        /* why not: an AHD_E_* code negated (2 = backend unavailable); 0 if available */
+    uint8_t reserved[2];
     char driver[128];      /* what was found, e.g. "usbip-win2 (0.9.8.1 request layout)" */
     char problem[256];     /* why it is not available, or "" */
 } ahd_status;

@@ -32,5 +32,6 @@ fn an_unavailable_backend_explains_why_and_exits_one() {
     let json = String::from_utf8(out.stdout).unwrap();
     assert!(json.trim_end().ends_with('}') && json.contains("\"available\":false"), "{json}");
     assert!(json.contains(&format!("\"backend\":\"{MISSING}\"")), "{json}");
+    assert!(json.contains("\"reason\":\"unsupported\""), "{json}");
     assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
 }

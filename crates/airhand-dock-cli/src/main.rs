@@ -45,14 +45,15 @@ fn main() -> ExitCode {
 fn status(args: &Args) -> ExitCode {
     let s = Dock::status(args.options.backend);
     if args.json {
-        let field = |v: &Option<String>| v.as_deref().map_or("null".to_owned(), json_string);
+        let field = |v: Option<&str>| v.map_or("null".to_owned(), json_string);
         println!(
-            "{{\"version\":{},\"backend\":{},\"available\":{},\"driver\":{},\"problem\":{}}}",
+            "{{\"version\":{},\"backend\":{},\"available\":{},\"driver\":{},\"problem\":{},\"reason\":{}}}",
             json_string(airhand_dock::VERSION),
             json_string(s.kind.as_str()),
             s.available,
-            field(&s.driver),
-            field(&s.problem),
+            field(s.driver.as_deref()),
+            field(s.problem.as_deref()),
+            field(s.reason.map(|r| r.as_str())),
         );
     } else {
         println!("backend:   {}", s.kind);
@@ -62,6 +63,9 @@ fn status(args: &Args) -> ExitCode {
         }
         if let Some(problem) = &s.problem {
             println!("problem:   {problem}");
+        }
+        if let Some(reason) = s.reason {
+            println!("reason:    {reason}");
         }
     }
     if s.available { ExitCode::SUCCESS } else { ExitCode::FAILURE }

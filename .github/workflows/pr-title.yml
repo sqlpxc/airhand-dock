@@ -33,6 +33,7 @@ jobs:
             usbip
             windows
             linux
+            uinput
             x360
             ffi
             cli

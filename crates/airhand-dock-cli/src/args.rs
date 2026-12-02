@@ -18,7 +18,7 @@ COMMANDS:
     help       Print this help
 
 OPTIONS:
-    -b, --backend <NAME>      auto (default), usbip-win2, vhci-hcd or export
+    -b, --backend <NAME>      auto (default), usbip-win2, vhci-hcd, uinput or export
     -l, --listen <IP:PORT>    USB/IP server address (export: default 127.0.0.1:3240;
                               usbip-win2: a loopback port)
         --attach-timeout <MS> How long plugging one device may take (default 10000)
