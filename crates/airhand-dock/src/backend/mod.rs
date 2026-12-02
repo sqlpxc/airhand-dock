@@ -7,6 +7,7 @@
 //! | [`Export`](BackendKind::Export) | any | USB/IP server only; attach with `usbip attach` yourself |
 
 mod export;
+pub(crate) mod usbip_win2;
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -103,6 +104,8 @@ pub(crate) trait Backend: Send + Sync {
 pub(crate) fn open(options: &DockOptions) -> Result<Box<dyn Backend>> {
     match options.backend.resolve() {
         BackendKind::Export => Ok(Box::new(export::Export::new(options)?)),
+        #[cfg(windows)]
+        BackendKind::UsbipWin2 => Ok(Box::new(usbip_win2::UsbipWin2::new(options)?)),
         other => {
             Err(Error::new(ErrorKind::Unsupported, format!("the {other} backend is not available on this platform")))
         }
@@ -112,6 +115,8 @@ pub(crate) fn open(options: &DockOptions) -> Result<Box<dyn Backend>> {
 pub(crate) fn probe(kind: BackendKind) -> BackendStatus {
     let kind = kind.resolve();
     match kind {
+        #[cfg(windows)]
+        BackendKind::UsbipWin2 => usbip_win2::probe(),
         BackendKind::Export => BackendStatus { kind, available: true, driver: None, problem: None },
         _ => BackendStatus {
             kind,
