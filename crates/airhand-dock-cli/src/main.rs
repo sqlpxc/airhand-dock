@@ -24,26 +24,25 @@ fn main() -> ExitCode {
     let result = match args.command {
         Command::Help => {
             print!("{}", args::HELP);
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Version => {
             println!("airhand-dock {}", airhand_dock::VERSION);
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
-        Command::Status => status(&args),
-        Command::Demo => demo(&args),
-        Command::Serve => serve::run(&args),
+        Command::Status => Ok(status(&args)),
+        Command::Demo => demo(&args).map(|()| ExitCode::SUCCESS),
+        Command::Serve => serve::run(&args).map(|()| ExitCode::SUCCESS),
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("airhand-dock: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    result.unwrap_or_else(|e| {
+        eprintln!("airhand-dock: {e}");
+        ExitCode::FAILURE
+    })
 }
 
-fn status(args: &Args) -> Result<(), airhand_dock::Error> {
+/// Prints the backend's status. An unusable backend is a result, not an error: the output says
+/// why, and the exit code (1) says so to scripts.
+fn status(args: &Args) -> ExitCode {
     let s = Dock::status(args.options.backend);
     if args.json {
         let field = |v: &Option<String>| v.as_deref().map_or("null".to_owned(), json_string);
@@ -65,7 +64,7 @@ fn status(args: &Args) -> Result<(), airhand_dock::Error> {
             println!("problem:   {problem}");
         }
     }
-    if s.available { Ok(()) } else { Err(airhand_dock::Error::from(std::io::Error::other("backend not available"))) }
+    if s.available { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 pub(crate) fn json_string(s: &str) -> String {
