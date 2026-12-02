@@ -1,0 +1,134 @@
+# Checks every push to main and every pull request:
+#   - format, clippy (warnings are errors) and tests on Windows and Linux (x64, arm64)
+#   - the C API: examples/c/x360_demo.c compiled against the shared and the static library, and run
+#   - Linux: the end-to-end tests against the real kernel (vhci-hcd), when the runner's kernel has it
+#   - the minimum supported Rust version
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Check ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            runner: windows-latest
+          - name: linux-x64
+            runner: ubuntu-24.04
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        if: matrix.name == 'linux-x64'
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build release libraries
+        run: cargo build --release -p airhand-dock-ffi
+
+      # ---- C API: the header and both libraries, as a C program uses them ----
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+
+      - name: C API (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          mkdir target\c
+          cl /nologo /W4 /WX /I crates\airhand-dock-ffi\include examples\c\x360_demo.c /Fo:target\c\ /Fe:target\c\x360_dll.exe target\release\airhand_dock.dll.lib || exit /b 1
+          copy target\release\airhand_dock.dll target\c\ || exit /b 1
+          target\c\x360_dll.exe export || exit /b 1
+          rem Static library: /MT, plus the system libraries listed in the README
+          cl /nologo /W4 /WX /MT /DAHD_STATIC /I crates\airhand-dock-ffi\include examples\c\x360_demo.c /Fo:target\c\ /Fe:target\c\x360_static.exe target\release\airhand_dock.lib kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib || exit /b 1
+          target\c\x360_static.exe export || exit /b 1
+
+      - name: C API (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p target/c
+          cc -Wall -Wextra -Werror -I crates/airhand-dock-ffi/include examples/c/x360_demo.c \
+            -o target/c/x360_so -Ltarget/release -lairhand_dock -lm
+          LD_LIBRARY_PATH=target/release target/c/x360_so export
+          # Static library, with the system libraries listed in the README
+          cc -Wall -Wextra -Werror -I crates/airhand-dock-ffi/include examples/c/x360_demo.c \
+            -o target/c/x360_static target/release/libairhand_dock.a -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
+          target/c/x360_static export
+
+      # ---- Linux: the real kernel ----
+
+      - name: Load vhci-hcd
+        id: vhci
+        if: runner.os == 'Linux'
+        run: |
+          if sudo modprobe vhci-hcd 2>/dev/null \
+            || { sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null 2>&1 && sudo modprobe vhci-hcd; }; then
+            echo "loaded=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::vhci-hcd is not available for kernel $(uname -r): skipping the kernel end-to-end tests"
+            echo "loaded=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: End to end through vhci-hcd
+        if: steps.vhci.outputs.loaded == 'true'
+        run: |
+          cargo test -p airhand-dock --test vhci_e2e --no-run
+          bin="$(ls -t target/debug/deps/vhci_e2e-* | grep -v '\.d$' | head -n1)"
+          sudo "$bin" --ignored --nocapture --test-threads=1
+          # The C demo through the native backend (needs root to attach)
+          sudo LD_LIBRARY_PATH=target/release target/c/x360_so
+
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read rust-version
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo check --workspace --all-targets --locked

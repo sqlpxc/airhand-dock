@@ -1,0 +1,242 @@
+# Release: pushing a vX.Y.Z or vX.Y.Z-rc.N tag builds every platform and publishes a GitHub Release.
+#
+#   git tag -a v0.1.0-rc.1 -m "airhand-dock 0.1.0-rc.1" && git push origin v0.1.0-rc.1   -> pre-release
+#   git tag -a v0.1.0      -m "airhand-dock 0.1.0"      && git push origin v0.1.0        -> release (Latest)
+#
+# The version comes from the tag: it is written into Cargo.toml before building (not committed).
+#
+# Published files (V = version, e.g. 0.1.0-rc.1). Names are stable so programs can download them:
+#   airhand-dock_V_windows-x64.zip     bin/airhand-dock.exe, lib/airhand_dock.dll + .dll.lib + .lib (static, /MT),
+#   airhand-dock_V_windows-arm64.zip   include/airhand_dock.h, LICENSE, README.md
+#   airhand-dock_V_linux-x64.tar.gz    bin/airhand-dock, lib/libairhand_dock.so + .a, include/airhand_dock.h,
+#   airhand-dock_V_linux-arm64.tar.gz  LICENSE, README.md (glibc 2.31+)
+#   SHA256SUMS.txt
+#
+# Windows binaries carry the C runtime (no Visual C++ redistributable needed), see .cargo/config.toml.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Parse the tag
+        id: meta
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-rc\.[0-9]+)?$ ]]; then
+            echo "::error::Tag $tag is not vX.Y.Z or vX.Y.Z-rc.N (e.g. v0.1.0, v0.1.0-rc.1)"
+            exit 1
+          fi
+          version="${tag#v}"
+          if [ -n "${BASH_REMATCH[2]}" ]; then prerelease=true; else prerelease=false; fi
+          src="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "$src" != "$version" ] && [ "$src" != "${BASH_REMATCH[1]}" ]; then
+            echo "::warning::Cargo.toml says $src; this release is built as $version (taken from the tag)"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "### airhand-dock $version (pre-release: $prerelease)" >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    name: Windows ${{ matrix.arch }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          # Cross-compiled: the runner's Visual Studio has the ARM64 tools
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Set version
+        run: sed -i -E "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
+
+      - name: Build
+        run: cargo build --release --target "$TARGET" -p airhand-dock-ffi -p airhand-dock-cli
+
+      - name: Package
+        run: |
+          name="airhand-dock_${VERSION}_windows-${{ matrix.arch }}"
+          out="target/$TARGET/release"
+          mkdir -p "pkg/$name/bin" "pkg/$name/lib" "pkg/$name/include" dist
+          cp "$out/airhand-dock.exe" "pkg/$name/bin/"
+          cp "$out/airhand_dock.dll" "$out/airhand_dock.dll.lib" "$out/airhand_dock.lib" "pkg/$name/lib/"
+          cp crates/airhand-dock-ffi/include/airhand_dock.h "pkg/$name/include/"
+          cp LICENSE README.md "pkg/$name/"
+          (cd pkg && 7z a -tzip "../dist/$name.zip" "$name" > /dev/null)
+          ls -l dist
+
+      - name: Smoke test
+        if: matrix.arch == 'x64'
+        run: |
+          bin="pkg/airhand-dock_${VERSION}_windows-x64/bin/airhand-dock.exe"
+          "$bin" --version | grep -F "$VERSION"
+          "$bin" status --backend export --json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # Built on Ubuntu 20.04 (glibc 2.31): runs on Ubuntu 20.04+, Debian 11+, RHEL 9+
+    container: ubuntu:20.04
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential
+
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Set version
+        run: sed -i -E "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
+
+      - name: Build
+        run: cargo build --release -p airhand-dock-ffi -p airhand-dock-cli
+
+      - name: Package
+        run: |
+          name="airhand-dock_${VERSION}_linux-${{ matrix.arch }}"
+          mkdir -p "pkg/$name/bin" "pkg/$name/lib" "pkg/$name/include" dist
+          cp target/release/airhand-dock "pkg/$name/bin/"
+          cp target/release/libairhand_dock.so target/release/libairhand_dock.a "pkg/$name/lib/"
+          cp crates/airhand-dock-ffi/include/airhand_dock.h "pkg/$name/include/"
+          cp LICENSE README.md "pkg/$name/"
+          tar -C pkg -czf "dist/$name.tar.gz" "$name"
+          ls -l dist
+
+      - name: Smoke test
+        run: |
+          pkg="pkg/airhand-dock_${VERSION}_linux-${{ matrix.arch }}"
+          "$pkg/bin/airhand-dock" --version | grep -F "$VERSION"
+          "$pkg/bin/airhand-dock" status --backend export --json
+          cc -Wall -Wextra -Werror -I "$pkg/include" examples/c/x360_demo.c -o x360_demo -L"$pkg/lib" -lairhand_dock -lm
+          LD_LIBRARY_PATH="$pkg/lib" ./x360_demo export
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish
+    needs: [prepare, windows, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Release notes
+        run: |
+          v="$VERSION"
+          url="https://github.com/$GH_REPO/releases/download/$TAG"
+          link() { echo "[$1]($url/$1)"; }
+          cat > notes.md <<EOF
+          ## Downloads
+
+          | Platform | Archive |
+          |---|---|
+          | Windows 10 1903+ / 11, x64 | $(link "airhand-dock_${v}_windows-x64.zip") |
+          | Windows 11, ARM64 | $(link "airhand-dock_${v}_windows-arm64.zip") |
+          | Linux x64 (glibc 2.31+) | $(link "airhand-dock_${v}_linux-x64.tar.gz") |
+          | Linux arm64 (glibc 2.31+) | $(link "airhand-dock_${v}_linux-arm64.tar.gz") |
+
+          Each archive has the \`airhand-dock\` command (\`bin/\`), the C library, shared and static (\`lib/\`), and \`include/airhand_dock.h\`.
+
+          - **Windows** needs [usbip-win2](https://github.com/vadimgrn/usbip-win2/releases) installed. Check with \`airhand-dock status\`, try with \`airhand-dock demo\`.
+          - **Linux** needs \`sudo modprobe vhci-hcd\` and root to attach devices.
+          - **Rust**: \`airhand-dock = { git = "https://github.com/$GH_REPO", tag = "$TAG" }\`
+          - Checksums: $(link SHA256SUMS.txt)
+
+          EOF
+          cat notes.md
+
+      # Created as a draft and published once every file is uploaded; re-running overwrites files
+      - name: Publish
+        run: |
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            pre=()
+            [ "$PRERELEASE" = true ] && pre=(--prerelease)
+            gh release create "$TAG" --draft --verify-tag --title "airhand-dock $TAG" \
+              --notes-file notes.md --generate-notes "${pre[@]}"
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          if [ "$PRERELEASE" = true ]; then latest=false; else latest=true; fi
+          gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" --latest="$latest"

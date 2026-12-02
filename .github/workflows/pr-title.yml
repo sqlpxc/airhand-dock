@@ -1,0 +1,39 @@
+# Checks that pull request titles follow Conventional Commits, in English:
+#
+#   type(scope): subject       e.g. fix(windows): cancel stale re-attach attempts
+#
+# Pull requests are squash-merged, so the title becomes the commit on main and the line in the
+# release notes. Types are the Conventional Commits defaults; the scope is optional, several are
+# separated by commas: feat(x360,ffi): ...; a breaking change adds "!": feat(ffi)!: ...
+# Keep the scope list in sync with README.md ("Commit messages").
+name: PR title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check PR title
+    runs-on: ubuntu-latest
+    steps:
+      - uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          scopes: |
+            usb
+            usbip
+            windows
+            linux
+            x360
+            ffi
+            cli
+            deps
