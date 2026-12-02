@@ -197,8 +197,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Linux, against the real kernel (needs root and vhci-hcd): enumeration, input reports, rumble,
 # unlink, unplug and latency, through both the socket pair and the TCP server path
 sudo modprobe vhci-hcd
-cargo test -p airhand-dock --test vhci_e2e --no-run
-sudo target/debug/deps/vhci_e2e-* --ignored --nocapture --test-threads=1
+cargo test -p airhand-dock --test vhci_e2e --no-run   # prints "Executable tests/vhci_e2e.rs (<path>)"
+sudo <path> --ignored --nocapture --test-threads=1
 ```
 
 Releases are built by `.github/workflows/release.yml` when a `vX.Y.Z` (or `vX.Y.Z-rc.N`) tag is

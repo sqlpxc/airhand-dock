@@ -4,8 +4,8 @@
 //! Needs root and `modprobe vhci-hcd`, so the tests are ignored by default:
 //!
 //! ```sh
-//! cargo test -p airhand-dock --test vhci_e2e --no-run      # as yourself
-//! sudo target/debug/deps/vhci_e2e-* --ignored --nocapture --test-threads=1
+//! cargo test -p airhand-dock --test vhci_e2e --no-run   # as yourself; prints the test binary's <path>
+//! sudo <path> --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! `through_the_kernel` uses the vhci-hcd backend (socket pair, no TCP). `through_tcp` exports
