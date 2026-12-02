@@ -1,0 +1,120 @@
+//! `airhand-dock`: backend status, a demo pad, and the sidecar mode (`serve`) through which other
+//! programs drive virtual devices over stdin/stdout. See `docs/sidecar.md` for the protocol.
+
+mod args;
+mod logger;
+mod serve;
+
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use airhand_dock::{Buttons, Dock, GamepadState, Xbox360};
+
+use args::{Args, Command};
+
+fn main() -> ExitCode {
+    let args = match Args::parse(std::env::args().skip(1)) {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("airhand-dock: {message}\n\nRun `airhand-dock help` for usage.");
+            return ExitCode::from(2);
+        }
+    };
+    logger::init(args.verbose);
+    let result = match args.command {
+        Command::Help => {
+            print!("{}", args::HELP);
+            Ok(())
+        }
+        Command::Version => {
+            println!("airhand-dock {}", airhand_dock::VERSION);
+            Ok(())
+        }
+        Command::Status => status(&args),
+        Command::Demo => demo(&args),
+        Command::Serve => serve::run(&args),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("airhand-dock: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn status(args: &Args) -> Result<(), airhand_dock::Error> {
+    let s = Dock::status(args.options.backend);
+    if args.json {
+        let field = |v: &Option<String>| v.as_deref().map_or("null".to_owned(), json_string);
+        println!(
+            "{{\"version\":{},\"backend\":{},\"available\":{},\"driver\":{},\"problem\":{}}}",
+            json_string(airhand_dock::VERSION),
+            json_string(s.kind.as_str()),
+            s.available,
+            field(&s.driver),
+            field(&s.problem),
+        );
+    } else {
+        println!("backend:   {}", s.kind);
+        println!("available: {}", if s.available { "yes" } else { "no" });
+        if let Some(driver) = &s.driver {
+            println!("driver:    {driver}");
+        }
+        if let Some(problem) = &s.problem {
+            println!("problem:   {problem}");
+        }
+    }
+    if s.available { Ok(()) } else { Err(airhand_dock::Error::from(std::io::Error::other("backend not available"))) }
+}
+
+pub(crate) fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Plugs a pad and animates it: the left stick circles, A blinks, the right trigger ramps.
+fn demo(args: &Args) -> Result<(), airhand_dock::Error> {
+    let dock = Dock::with_options(args.options.clone())?;
+    let pad = Xbox360::new();
+    pad.on_output(|o| {
+        println!("host output: rumble {}/{}, led {:#04x}, player {:?}", o.large_motor, o.small_motor, o.led, o.player())
+    });
+    let plugged = dock.plug(&pad)?;
+    println!("plugged an Xbox 360 controller: {plugged:?}");
+    if let Some(addr) = plugged.attached().address.filter(|_| dock.backend() == airhand_dock::BackendKind::Export) {
+        println!("attach it with: usbip --tcp-port {} attach -r {} -b {}", addr.port(), addr.ip(), plugged.busid());
+    }
+    println!("animating for {} s...", args.seconds);
+
+    let start = Instant::now();
+    let end = start + Duration::from_secs(args.seconds);
+    while Instant::now() < end {
+        let t = start.elapsed().as_secs_f64();
+        let a = t * std::f64::consts::TAU / 2.0;
+        pad.set_state(&GamepadState {
+            buttons: if (t as u64) % 2 == 0 { Buttons::A } else { Buttons::empty() },
+            right_trigger: ((t * 128.0) as u64 % 256) as u8,
+            left_x: (a.cos() * 32767.0) as i16,
+            left_y: (a.sin() * 32767.0) as i16,
+            ..Default::default()
+        });
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    plugged.unplug();
+    println!("unplugged");
+    Ok(())
+}

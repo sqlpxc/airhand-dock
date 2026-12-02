@@ -12,6 +12,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "airhand-dock-cli"
+version = "0.1.0"
+dependencies = [
+ "airhand-dock",
+ "log",
+]
+
+[[package]]
 name = "airhand-dock-ffi"
 version = "0.1.0"
 dependencies = [
