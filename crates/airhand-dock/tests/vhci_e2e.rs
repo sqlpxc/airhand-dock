@@ -1,5 +1,5 @@
-//! End to end against the real Linux USB stack: the pad is attached through vhci-hcd, enumerated
-//! by the kernel, and driven from user space through usbfs (`/dev/bus/usb`).
+//! End to end against the real Linux USB stack: the pad is attached through vhci-hcd and
+//! enumerated by the kernel.
 //!
 //! Needs root and `modprobe vhci-hcd`, so the tests are ignored by default:
 //!
@@ -8,9 +8,11 @@
 //! sudo <path> --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! `through_the_kernel` uses the vhci-hcd backend (socket pair, no TCP). `through_tcp` exports
-//! the pad on a TCP server and attaches it the way `usbip attach` does (import handshake, then the
-//! connected socket to vhci-hcd), which is the server path usbip-win2 uses on Windows.
+//! - `through_the_kernel`: the vhci-hcd backend (socket pair, no TCP), driven through usbfs.
+//! - `through_tcp`: the pad exported on a TCP server and attached the way `usbip attach` does
+//!   (import handshake, then the connected socket to vhci-hcd): the server path usbip-win2 uses.
+//! - `through_xpad`: the kernel's own Xbox 360 driver binds the pad; input arrives as evdev events
+//!   and force feedback comes back as rumble. Skipped where the xpad module does not exist.
 
 #![cfg(target_os = "linux")]
 
@@ -18,7 +20,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -30,10 +33,23 @@ const VHCI: &str = "/sys/devices/platform/vhci_hcd.0";
 const USBDEVFS_CLAIMINTERFACE: libc::c_ulong = 0x8004_550F;
 /// `_IOR('U', 16, unsigned int)`
 const USBDEVFS_RELEASEINTERFACE: libc::c_ulong = 0x8004_5510;
+/// `_IOR('U', 27, struct usbdevfs_disconnect_claim)`: claim, taking it from any bound driver
+const USBDEVFS_DISCONNECT_CLAIM: libc::c_ulong = 0x8108_551B;
 /// `_IOWR('U', 0, struct usbdevfs_ctrltransfer)`
 const USBDEVFS_CONTROL: libc::c_ulong = 0xC018_5500;
 /// `_IOWR('U', 2, struct usbdevfs_bulktransfer)`, also used for interrupt endpoints
 const USBDEVFS_BULK: libc::c_ulong = 0xC018_5502;
+/// `_IOW('E', 0x80, struct ff_effect)`
+const EVIOCSFF: libc::c_ulong = 0x4030_4580;
+
+const EV_KEY: u16 = 0x01;
+const EV_ABS: u16 = 0x03;
+const EV_FF: u16 = 0x15;
+const BTN_A: u16 = 0x130;
+const ABS_X: u16 = 0x00;
+const ABS_Y: u16 = 0x01;
+const ABS_RZ: u16 = 0x05;
+const FF_RUMBLE: u16 = 0x50;
 
 #[repr(C)]
 struct CtrlTransfer {
@@ -54,6 +70,66 @@ struct BulkTransfer {
     data: *mut libc::c_void,
 }
 
+#[repr(C)]
+struct DisconnectClaim {
+    interface: u32,
+    flags: u32,
+    driver: [u8; 256],
+}
+
+/// Waits for a configured 045E:028E device under vhci-hcd; returns its sysfs directory.
+fn wait_for_pad() -> PathBuf {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let found = fs::read_dir("/sys/bus/usb/devices").unwrap().flatten().find_map(|e| {
+            let path = fs::canonicalize(e.path()).ok()?;
+            let read = |f: &str| fs::read_to_string(path.join(f)).ok().map(|s| s.trim().to_owned());
+            let ours = path.to_string_lossy().contains("vhci_hcd")
+                && read("idVendor")? == "045e"
+                && read("idProduct")? == "028e"
+                && read("bConfigurationValue")? == "1";
+            ours.then_some(path)
+        });
+        if let Some(found) = found {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "the kernel never enumerated the pad");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The driver bound to interface 0 of the pad, if any.
+fn interface_driver(sysfs: &Path) -> Option<String> {
+    let name = sysfs.file_name()?.to_string_lossy().into_owned();
+    let link = fs::read_link(sysfs.join(format!("{name}:1.0")).join("driver")).ok()?;
+    Some(link.file_name()?.to_string_lossy().into_owned())
+}
+
+fn gone(sysfs: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while sysfs.exists() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// Waits for an output the host sent that matches `want`, skipping others (a kernel driver bound
+/// to the pad sends its own LED commands).
+fn wait_output(outputs: &mpsc::Receiver<Xbox360Output>, want: impl Fn(&Xbox360Output) -> bool) -> Xbox360Output {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match outputs.recv_timeout(left) {
+            Ok(o) if want(&o) => return o,
+            Ok(_) => {}
+            Err(_) => panic!("the host never sent the expected output"),
+        }
+    }
+}
+
 /// The pad as the kernel sees it, opened through usbfs with interface 0 claimed.
 struct Usbfs {
     fd: OwnedFd,
@@ -61,25 +137,8 @@ struct Usbfs {
 }
 
 impl Usbfs {
-    /// Waits for a 045E:028E device under vhci-hcd to be enumerated and configured, then opens it.
     fn open() -> Self {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let sysfs = loop {
-            let found = fs::read_dir("/sys/bus/usb/devices").unwrap().flatten().find_map(|e| {
-                let path = fs::canonicalize(e.path()).ok()?;
-                let read = |f: &str| fs::read_to_string(path.join(f)).ok().map(|s| s.trim().to_owned());
-                let ours = path.to_string_lossy().contains("vhci_hcd")
-                    && read("idVendor")? == "045e"
-                    && read("idProduct")? == "028e"
-                    && read("bConfigurationValue")? == "1";
-                ours.then_some(path)
-            });
-            if let Some(found) = found {
-                break found;
-            }
-            assert!(Instant::now() < deadline, "the kernel never enumerated the pad");
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        let sysfs = wait_for_pad();
         let read = |f: &str| fs::read_to_string(sysfs.join(f)).unwrap().trim().to_owned();
         let node = format!(
             "/dev/bus/usb/{:03}/{:03}",
@@ -88,10 +147,24 @@ impl Usbfs {
         );
         let file = fs::OpenOptions::new().read(true).write(true).open(&node).unwrap();
         let usbfs = Self { fd: file.into(), sysfs };
-        let mut interface: libc::c_uint = 0;
-        // SAFETY: the ioctl reads one unsigned int.
-        let r = unsafe { libc::ioctl(usbfs.fd.as_raw_fd(), USBDEVFS_CLAIMINTERFACE, &mut interface) };
-        assert_eq!(r, 0, "claim interface 0: {}", std::io::Error::last_os_error());
+
+        // Kernels with xpad bind the pad on their own: take the interface over, as libusb does.
+        let mut claim = DisconnectClaim { interface: 0, flags: 0, driver: [0; 256] };
+        // SAFETY: the ioctl reads one usbdevfs_disconnect_claim.
+        let mut r = unsafe { libc::ioctl(usbfs.fd.as_raw_fd(), USBDEVFS_DISCONNECT_CLAIM, &mut claim) };
+        if r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTTY) {
+            // Before Linux 3.13.
+            let mut interface: libc::c_uint = 0;
+            // SAFETY: the ioctl reads one unsigned int.
+            r = unsafe { libc::ioctl(usbfs.fd.as_raw_fd(), USBDEVFS_CLAIMINTERFACE, &mut interface) };
+        }
+        assert_eq!(
+            r,
+            0,
+            "claim interface 0 (bound to {:?}): {}",
+            interface_driver(&usbfs.sysfs),
+            std::io::Error::last_os_error()
+        );
         usbfs
     }
 
@@ -142,18 +215,7 @@ impl Drop for Usbfs {
     }
 }
 
-fn gone(sysfs: &std::path::Path) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while sysfs.exists() {
-        if Instant::now() > deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    true
-}
-
-/// Everything the pad should do once the kernel has it.
+/// Everything the pad should do once the kernel has it, driven through usbfs.
 fn exercise(pad: &Xbox360, outputs: &mpsc::Receiver<Xbox360Output>, plugged: Plugged) {
     let usb = Usbfs::open();
     assert_eq!(usb.sysfs("product"), "Controller");
@@ -168,9 +230,10 @@ fn exercise(pad: &Xbox360, outputs: &mpsc::Receiver<Xbox360Output>, plugged: Plu
     assert_eq!(&caps[..4], &[0x00, 0x14, 0xFF, 0xFF]);
     assert!(usb.control([0xC1, 0x01, 0x00, 0x05, 0, 0, 8, 0], &mut [0u8; 8]).is_err(), "unknown requests stall");
 
-    // The initial state, then a change made while the kernel waits for one.
-    let first = usb.read_report();
-    assert_eq!(&first[..2], &[0x00, 0x14]);
+    // Make the next report differ from anything a kernel driver may have read before us, then
+    // read it; then a change made while the kernel waits for one.
+    pad.set_state(&GamepadState { left_trigger: 1, ..Default::default() });
+    assert_eq!(usb.read_report()[4], 1);
     let feeder = pad.clone();
     let t = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
@@ -191,12 +254,9 @@ fn exercise(pad: &Xbox360, outputs: &mpsc::Receiver<Xbox360Output>, plugged: Plu
     // Rumble and LED from the host side.
     usb.transfer(0x01, &mut [0x01, 0x03, 0x07], 1000).unwrap();
     usb.transfer(0x01, &mut [0x00, 0x08, 0x00, 0xFF, 0x10, 0, 0, 0], 1000).unwrap();
-    let led = outputs.recv_timeout(Duration::from_secs(2)).unwrap();
+    let led = wait_output(outputs, |o| o.led == 0x07);
     assert_eq!(led.player(), Some(2));
-    assert_eq!(
-        outputs.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Xbox360Output { large_motor: 0xFF, small_motor: 0x10, led: 0x07 }
-    );
+    wait_output(outputs, |o| *o == Xbox360Output { large_motor: 0xFF, small_motor: 0x10, led: 0x07 });
 
     // Latency: a state change until the kernel hands the report to user space.
     let rounds = 2000;
@@ -215,7 +275,7 @@ fn exercise(pad: &Xbox360, outputs: &mpsc::Receiver<Xbox360Output>, plugged: Plu
     plugged.unplug();
     assert!(gone(&sysfs), "the kernel still has the pad after unplugging");
     assert!(!pad.is_connected());
-    assert_eq!(outputs.recv_timeout(Duration::from_secs(2)).unwrap(), Xbox360Output::default());
+    wait_output(outputs, |o| *o == Xbox360Output::default());
 }
 
 fn pad() -> (Xbox360, mpsc::Receiver<Xbox360Output>) {
@@ -227,12 +287,16 @@ fn pad() -> (Xbox360, mpsc::Receiver<Xbox360Output>) {
     (pad, rx)
 }
 
+fn vhci_dock() -> Dock {
+    let status = Dock::status(BackendKind::VhciHcd);
+    assert!(status.available, "{status:?}");
+    Dock::with_options(DockOptions::default().backend(BackendKind::VhciHcd)).unwrap()
+}
+
 #[test]
 #[ignore = "needs root and vhci-hcd"]
 fn through_the_kernel() {
-    let status = Dock::status(BackendKind::VhciHcd);
-    assert!(status.available, "{status:?}");
-    let dock = Dock::with_options(DockOptions::default().backend(BackendKind::VhciHcd)).unwrap();
+    let dock = vhci_dock();
     let (pad, outputs) = pad();
     let plugged = dock.plug(&pad).unwrap();
     println!("plugged: {plugged:?}");
@@ -280,4 +344,115 @@ fn through_tcp() {
         .unwrap();
     drop(s); // the kernel holds its own reference
     exercise(&pad, &outputs, plugged);
+}
+
+/// The input device xpad creates for the pad.
+struct Evdev {
+    fd: OwnedFd,
+}
+
+impl Evdev {
+    /// Waits for xpad's input device under vhci-hcd and opens it.
+    fn open() -> Self {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let node = loop {
+            let found = fs::read_dir("/sys/class/input").unwrap().flatten().find_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let path = fs::canonicalize(e.path()).ok()?;
+                let ours = name.starts_with("event")
+                    && path.to_string_lossy().contains("vhci_hcd")
+                    && fs::read_to_string(e.path().join("device/name")).ok()?.trim() == "Microsoft X-Box 360 pad";
+                ours.then(|| PathBuf::from("/dev/input").join(name))
+            });
+            if let Some(found) = found.filter(|n| n.exists()) {
+                break found;
+            }
+            assert!(Instant::now() < deadline, "xpad never created an input device for the pad");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let file = fs::OpenOptions::new().read(true).write(true).open(&node).unwrap();
+        Self { fd: file.into() }
+    }
+
+    /// Reads events until one has `kind`, `code` and `value`.
+    fn wait(&self, kind: u16, code: u16, value: i32) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
+            let mut pfd = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd.
+            let ready = unsafe { libc::poll(&mut pfd, 1, left) };
+            assert!(ready > 0, "no event {kind:#x}/{code:#x} = {value} from xpad");
+            // SAFETY: input_event is plain data; all zero is valid.
+            let mut ev: libc::input_event = unsafe { std::mem::zeroed() };
+            let size = size_of::<libc::input_event>();
+            // SAFETY: `ev` is `size` writable bytes.
+            let n = unsafe { libc::read(self.fd.as_raw_fd(), (&raw mut ev).cast(), size) };
+            assert_eq!(n, size as isize);
+            if (ev.type_, ev.code, ev.value) == (kind, code, value) {
+                return;
+            }
+        }
+    }
+
+    /// Uploads a rumble effect and plays it, through the kernel's force feedback interface.
+    fn rumble(&self, strong: u16, weak: u16) {
+        assert_eq!(size_of::<libc::ff_effect>(), 48, "EVIOCSFF encodes the struct size");
+        // SAFETY: ff_effect is plain data; all zero is valid.
+        let mut effect: libc::ff_effect = unsafe { std::mem::zeroed() };
+        effect.type_ = FF_RUMBLE;
+        effect.id = -1;
+        effect.replay.length = 2000;
+        // The union's ff_rumble_effect: strong_magnitude, weak_magnitude.
+        effect.u[0] = u64::from(strong) | u64::from(weak) << 16;
+        // SAFETY: the ioctl reads and updates one ff_effect.
+        let r = unsafe { libc::ioctl(self.fd.as_raw_fd(), EVIOCSFF, &mut effect) };
+        assert_eq!(r, 0, "upload rumble: {}", std::io::Error::last_os_error());
+        // SAFETY: as above.
+        let mut play: libc::input_event = unsafe { std::mem::zeroed() };
+        play.type_ = EV_FF;
+        play.code = effect.id as u16;
+        play.value = 1;
+        let size = size_of::<libc::input_event>();
+        // SAFETY: `play` is `size` readable bytes.
+        let n = unsafe { libc::write(self.fd.as_raw_fd(), (&raw const play).cast(), size) };
+        assert_eq!(n, size as isize, "play rumble: {}", std::io::Error::last_os_error());
+    }
+}
+
+#[test]
+#[ignore = "needs root and vhci-hcd"]
+fn through_xpad() {
+    if !Command::new("modprobe").arg("xpad").status().is_ok_and(|s| s.success()) {
+        println!("skipped: this kernel has no xpad driver");
+        return;
+    }
+    let dock = vhci_dock();
+    let (pad, outputs) = pad();
+    let plugged = dock.plug(&pad).unwrap();
+    let sysfs = wait_for_pad();
+    let input = Evdev::open();
+    assert_eq!(interface_driver(&sysfs).as_deref(), Some("xpad"));
+
+    // xpad sets the LED ring to its player number when it binds.
+    let led = wait_output(&outputs, |o| o.player().is_some());
+    println!("xpad bound the pad as player {:?}", led.player());
+
+    // Buttons, sticks (Linux's Y axis points down: xpad inverts it) and triggers as evdev events.
+    pad.set_state(&GamepadState { buttons: Buttons::A, ..Default::default() });
+    input.wait(EV_KEY, BTN_A, 1);
+    pad.set_state(&GamepadState { left_x: 12345, left_y: 1000, right_trigger: 200, ..Default::default() });
+    input.wait(EV_ABS, ABS_X, 12345);
+    input.wait(EV_ABS, ABS_Y, -1001);
+    input.wait(EV_ABS, ABS_RZ, 200);
+    pad.set_state(&GamepadState::default());
+    input.wait(EV_KEY, BTN_A, 0);
+
+    // Force feedback from a game becomes rumble at the pad.
+    input.rumble(0x8000, 0x4000);
+    wait_output(&outputs, |o| (o.large_motor, o.small_motor) == (0x80, 0x40));
+
+    drop(input);
+    plugged.unplug();
+    assert!(gone(&sysfs), "the kernel still has the pad after unplugging");
 }
