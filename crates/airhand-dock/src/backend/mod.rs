@@ -8,6 +8,8 @@
 
 mod export;
 pub(crate) mod usbip_win2;
+#[cfg(target_os = "linux")]
+mod vhci_hcd;
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -106,6 +108,8 @@ pub(crate) fn open(options: &DockOptions) -> Result<Box<dyn Backend>> {
         BackendKind::Export => Ok(Box::new(export::Export::new(options)?)),
         #[cfg(windows)]
         BackendKind::UsbipWin2 => Ok(Box::new(usbip_win2::UsbipWin2::new(options)?)),
+        #[cfg(target_os = "linux")]
+        BackendKind::VhciHcd => Ok(Box::new(vhci_hcd::VhciHcd::new()?)),
         other => {
             Err(Error::new(ErrorKind::Unsupported, format!("the {other} backend is not available on this platform")))
         }
@@ -117,6 +121,8 @@ pub(crate) fn probe(kind: BackendKind) -> BackendStatus {
     match kind {
         #[cfg(windows)]
         BackendKind::UsbipWin2 => usbip_win2::probe(),
+        #[cfg(target_os = "linux")]
+        BackendKind::VhciHcd => vhci_hcd::probe(),
         BackendKind::Export => BackendStatus { kind, available: true, driver: None, problem: None },
         _ => BackendStatus {
             kind,
