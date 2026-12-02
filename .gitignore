@@ -1,0 +1,6 @@
+target/
+*.log
+.DS_Store
+# Release packaging scratch space (see .github/workflows/release.yml)
+/dist/
+/pkg/

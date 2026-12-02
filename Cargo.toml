@@ -1,0 +1,37 @@
+# airhand-dock workspace.
+#
+#   crates/airhand-dock      the library: USB/IP device link, OS backends, virtual devices
+#   crates/airhand-dock-ffi  C ABI over the library (airhand_dock.dll / libairhand_dock.so + include/airhand_dock.h)
+#   crates/airhand-dock-cli  the `airhand-dock` command: status, demo, and the stdin/stdout sidecar mode
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+authors = ["sqlpxc <sqlpxc@gmail.com>"]
+repository = "https://github.com/sqlpxc/airhand-dock"
+
+[workspace.dependencies]
+airhand-dock = { path = "crates/airhand-dock" }
+log = "0.4"
+libc = "0.2"
+# Same minor version as Airhand's lock file, so integrating the library adds no second copy.
+windows-sys = "0.61"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# Unwinding stays on: the C ABI catches panics at the boundary instead of aborting the host process.
+panic = "unwind"
+strip = true

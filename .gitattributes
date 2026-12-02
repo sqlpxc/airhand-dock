@@ -1,0 +1,3 @@
+# Shell scripts keep LF even when checked out on Windows, otherwise they fail in WSL / Linux
+*.sh text eol=lf
+*.py text eol=lf
