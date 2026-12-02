@@ -31,12 +31,15 @@
 #![warn(missing_debug_implementations)]
 
 mod backend;
+pub mod devices;
 mod dock;
 mod error;
 pub mod usb;
 pub mod usbip;
 
 pub use backend::{Attached, BackendKind, BackendStatus};
+#[cfg(feature = "xbox360")]
+pub use devices::xbox360::{Buttons, GamepadState, Xbox360, Xbox360Output};
 pub use dock::{Dock, DockOptions, Plugged};
 pub use error::{Error, ErrorKind, Result};
 pub use usb::{Pluggable, UsbDevice, VirtualDevice};

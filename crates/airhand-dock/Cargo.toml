@@ -11,6 +11,11 @@ readme = "../../README.md"
 keywords = ["usbip", "gamepad", "xinput", "virtual-device", "usb"]
 categories = ["hardware-support", "emulators"]
 
+[features]
+default = ["xbox360"]
+# Wired Xbox 360 controller (XInput through Windows' built-in xusb22 driver)
+xbox360 = []
+
 [dependencies]
 log.workspace = true
 
