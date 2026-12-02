@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "airhand-dock"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "log",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "airhand-dock-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "airhand-dock",
  "log",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "airhand-dock-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "airhand-dock",
 ]

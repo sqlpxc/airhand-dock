@@ -20,6 +20,7 @@ const AHD_BACKEND_AUTO: u32 = 0;
 const AHD_BACKEND_USBIP_WIN2: u32 = 1;
 const AHD_BACKEND_VHCI_HCD: u32 = 2;
 const AHD_BACKEND_EXPORT: u32 = 3;
+const AHD_BACKEND_UINPUT: u32 = 4;
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -74,6 +75,7 @@ fn backend_kind(value: u32) -> Option<BackendKind> {
         AHD_BACKEND_USBIP_WIN2 => BackendKind::UsbipWin2,
         AHD_BACKEND_VHCI_HCD => BackendKind::VhciHcd,
         AHD_BACKEND_EXPORT => BackendKind::Export,
+        AHD_BACKEND_UINPUT => BackendKind::Uinput,
         _ => return None,
     })
 }
@@ -83,6 +85,7 @@ fn backend_value(kind: BackendKind) -> u32 {
         BackendKind::UsbipWin2 => AHD_BACKEND_USBIP_WIN2,
         BackendKind::VhciHcd => AHD_BACKEND_VHCI_HCD,
         BackendKind::Export => AHD_BACKEND_EXPORT,
+        BackendKind::Uinput => AHD_BACKEND_UINPUT,
         _ => AHD_BACKEND_AUTO,
     }
 }
@@ -118,7 +121,9 @@ pub struct ahd_status {
     pub struct_size: u32,
     pub backend: u32,
     pub available: u8,
-    pub reserved: [u8; 3],
+    /// Why it is not available: the AHD_E_* code negated (2 = backend unavailable); 0 if available
+    pub reason: u8,
+    pub reserved: [u8; 2],
     pub driver: [c_char; 128],
     pub problem: [c_char; 256],
 }
@@ -145,6 +150,7 @@ pub unsafe extern "C" fn ahd_status_get(backend: u32, out: *mut ahd_status) -> i
         let status = Dock::status(kind);
         out.backend = backend_value(status.kind);
         out.available = u8::from(status.available);
+        out.reason = status.reason.map_or(0, |r| r.code() as u8);
         fill(&mut out.driver, status.driver.as_deref().unwrap_or(""));
         fill(&mut out.problem, status.problem.as_deref().unwrap_or(""));
         AHD_OK

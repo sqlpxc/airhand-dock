@@ -65,20 +65,23 @@ fn writable(path: &Path) -> bool {
 }
 
 pub(crate) fn probe() -> BackendStatus {
-    let mut status = BackendStatus { kind: BackendKind::VhciHcd, available: false, driver: None, problem: None };
+    let kind = BackendKind::VhciHcd;
     let Some(root) = root() else {
-        status.problem = Some("vhci-hcd is not loaded; run `sudo modprobe vhci-hcd`".into());
-        return status;
+        return BackendStatus::unavailable(
+            kind,
+            ErrorKind::BackendUnavailable,
+            "vhci-hcd is not loaded; run `sudo modprobe vhci-hcd`",
+        );
     };
     let ports = VhciHcd { root: root.clone() }.ports().unwrap_or_default();
     let free = ports.iter().filter(|p| p.state == PORT_FREE).count();
-    status.driver = Some(format!("vhci-hcd ({free} of {} ports free)", ports.len()));
+    let driver = format!("vhci-hcd ({free} of {} ports free)", ports.len());
     if writable(&root.join("attach")) {
-        status.available = true;
+        BackendStatus::available(kind, driver)
     } else {
-        status.problem = Some("attaching through vhci-hcd needs root".into());
+        BackendStatus::unavailable(kind, ErrorKind::PermissionDenied, "attaching through vhci-hcd needs root")
+            .with_driver(driver)
     }
-    status
 }
 
 impl VhciHcd {

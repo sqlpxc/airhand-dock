@@ -11,8 +11,8 @@ for any program that needs the same.
 
 | | Windows 10 1903+ / 11 (x64, ARM64) | Linux |
 |---|---|---|
-| OS side | [usbip-win2](https://github.com/vadimgrn/usbip-win2) (signed kernel driver) | `vhci-hcd` (in the mainline kernel) |
-| Privileges | none | root to attach |
+| OS side | [usbip-win2](https://github.com/vadimgrn/usbip-win2) (signed kernel driver) | `vhci-hcd` (in the mainline kernel); without root, `uinput` |
+| Privileges | none | root for vhci-hcd; otherwise access to `/dev/uinput` |
 | Devices | Xbox 360 controller (wired, 045E:028E) | same |
 
 ## How it works
@@ -38,6 +38,12 @@ enumerated like real hardware:
   (through its IOCTL interface) to attach `127.0.0.1:<port>/<busid>`. Only the kernel's own
   connection may import it.
 - **Linux**: no TCP at all. One end of a socket pair is handed straight to `vhci-hcd` through sysfs.
+- **Linux without root** (`uinput`): vhci-hcd's `attach` file is root's, so a program running as
+  the desktop user cannot use it. The dock then plays the USB host as well: a thread on the other
+  end of the socket pair speaks USB/IP to the device and does what the kernel's `xpad` driver
+  would, turning reports into evdev events of a uinput device and force feedback into rumble.
+  Programs see the same input device (name, ids, buttons, axes, rumble). Only devices the dock has
+  a driver for (the Xbox 360 controller) can be plugged this way.
 - **Export** (any OS): devices are only offered on a USB/IP server; attach them yourself, e.g. with
   `usbip attach` on another machine.
 
@@ -61,8 +67,15 @@ enumerated like real hardware:
 later; any release works through its `usbip.exe` if its IOCTL layout is unknown to this build).
 Nothing else; airhand-dock talks to the driver directly and needs no administrator rights.
 
-**Linux**: `sudo modprobe vhci-hcd` (add `vhci-hcd` to `/etc/modules-load.d/` to keep it), and run
-as root, or use the export backend and `sudo usbip attach`.
+**Linux**: as root, `sudo modprobe vhci-hcd` (add `vhci-hcd` to `/etc/modules-load.d/` to keep it).
+As a normal user, the uinput backend needs access to `/dev/uinput`. Many desktops already grant it
+to the user at the seat (Steam's `steam-devices` rules do); otherwise add a udev rule:
+
+```console
+$ echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' \
+    | sudo tee /etc/udev/rules.d/60-airhand-dock-uinput.rules
+$ sudo udevadm control --reload && sudo udevadm trigger --name-match=uinput
+```
 
 ### 2. Try it
 
@@ -83,13 +96,13 @@ $ airhand-dock demo --seconds 20     # the left stick circles, A blinks; open jo
 
 ```toml
 [dependencies]
-airhand-dock = { git = "https://github.com/sqlpxc/airhand-dock", tag = "v0.1.0" }
+airhand-dock = { git = "https://github.com/sqlpxc/airhand-dock", tag = "v0.2.0" }
 ```
 
 ```rust
 use airhand_dock::{Buttons, Dock, GamepadState, Xbox360};
 
-let dock = Dock::new()?;                  // usbip-win2 on Windows, vhci-hcd on Linux
+let dock = Dock::new()?;                  // usbip-win2 on Windows; vhci-hcd (root) or uinput on Linux
 let pad = Xbox360::new();
 pad.on_output(|out| {
     // Rumble from the game (and the player number Windows assigned, from the LED).
@@ -108,7 +121,8 @@ drop(plugged);                            // unplugs the pad
 ```
 
 `Dock::status(BackendKind::Auto)` tells, without side effects, whether the backend is usable and
-why not (driver missing, root needed...), so a UI can offer to install usbip-win2.
+why not: `reason` is an `ErrorKind` a program can act on (`BackendUnavailable`: offer to install
+usbip-win2; `PermissionDenied`: explain the uinput rule), `problem` the English text.
 
 ### C and other languages (C ABI)
 
@@ -167,7 +181,7 @@ SYSTEM; `Dock::status` drives the "install usbip-win2" hint. See [docs/integrati
 
 | Path | Contents |
 |---|---|
-| `crates/airhand-dock` | The library: USB device model (`usb`), USB/IP protocol and link (`usbip`), OS backends, devices (`devices`), `Dock` |
+| `crates/airhand-dock` | The library: USB device model (`usb`), USB/IP protocol and link (`usbip`), OS backends (usbip-win2, vhci-hcd, uinput, export), devices (`devices`), `Dock` |
 | `crates/airhand-dock-ffi` | C ABI: `airhand_dock.{dll,so,lib,a}`, `include/airhand_dock.h` |
 | `crates/airhand-dock-cli` | The `airhand-dock` command: `status`, `demo`, `serve` |
 | `examples/c` | C example, also the C ABI test in CI |
@@ -199,6 +213,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 sudo modprobe vhci-hcd
 cargo test -p airhand-dock --test vhci_e2e --no-run   # prints "Executable tests/vhci_e2e.rs (<path>)"
 sudo <path> --ignored --nocapture --test-threads=1
+
+# Linux, the uinput backend: evdev events, ids, force feedback, unplug and latency
+sudo modprobe uinput evdev
+cargo test -p airhand-dock --test uinput_e2e --no-run
+sudo <path> --ignored --nocapture --test-threads=1
 ```
 
 Releases are built by `.github/workflows/release.yml` when a `vX.Y.Z` (or `vX.Y.Z-rc.N`) tag is
@@ -208,7 +227,7 @@ pushed: Windows x64 / ARM64 and Linux x64 / arm64 archives plus `SHA256SUMS.txt`
 
 [Conventional Commits](https://www.conventionalcommits.org/), in English: `type(scope): subject`,
 e.g. `feat(x360): report the player number`, `fix(windows): cancel stale re-attach attempts`.
-Scopes: `usb`, `usbip`, `windows`, `linux`, `x360`, `ffi`, `cli`, `deps` (or none).
+Scopes: `usb`, `usbip`, `windows`, `linux`, `uinput`, `x360`, `ffi`, `cli`, `deps` (or none).
 
 ## Acknowledgements
 

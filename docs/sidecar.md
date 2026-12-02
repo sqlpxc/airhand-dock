@@ -7,7 +7,7 @@ it over stdin/stdout. Options (`--backend`, `--listen`, `-v` ...) are those of t
 logs go to stderr.
 
 ```console
-$ airhand-dock serve [--backend auto|usbip-win2|vhci-hcd|export] [--listen IP:PORT] [-v]
+$ airhand-dock serve [--backend auto|usbip-win2|vhci-hcd|uinput|export] [--listen IP:PORT] [-v]
 ```
 
 ## Framing

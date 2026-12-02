@@ -6,7 +6,9 @@
 //!
 //! Devices are served over USB/IP and attached by the OS's virtual host controller:
 //! [usbip-win2](https://github.com/vadimgrn/usbip-win2) on Windows (a signed kernel driver, no
-//! driver of our own), the kernel's `vhci-hcd` on Linux. All device logic runs in user space.
+//! driver of our own), the kernel's `vhci-hcd` on Linux. Without root on Linux, devices the dock has
+//! a driver for (the Xbox 360 controller) are exposed through `uinput` instead, with the dock playing
+//! the USB host. All device logic runs in user space.
 //!
 //! ```no_run
 //! use airhand_dock::{Buttons, Dock, GamepadState, Xbox360};

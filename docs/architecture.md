@@ -18,6 +18,7 @@ crates/airhand-dock/src
 ├── backend/    How a served device reaches the OS
 │   ├── usbip_win2/     Windows: loopback server + usbip-win2 IOCTLs (layout.rs, vhci.rs, owner.rs, usbip_exe.rs)
 │   ├── vhci_hcd.rs     Linux: socket pair + /sys/devices/platform/vhci_hcd.0
+│   ├── uinput.rs       Linux without root: a USB host in the process + uinput (xpad's mapping and force feedback)
 │   └── export.rs       Server only
 ├── devices/    Built-in devices (one Cargo feature each)
 │   └── xbox360.rs
@@ -41,6 +42,18 @@ the dock knows backends. Nothing below `devices` knows any device.
   `notify_in` skip the lock entirely when no request waits, without losing a wake-up.
 - Unplugging shuts the stream down. On Windows, where that does not wake a blocked `recv`, the
   reader's pending receive is also cancelled (`CancelIoEx` on its own socket handle).
+
+## Linux without root (uinput)
+
+vhci-hcd's `attach` file is root's. When it can't be used, `BackendKind::Auto` picks the uinput
+backend: the device's link gets one end of a socket pair as usual, and a thread on the other end is
+the host. It speaks USB/IP to the link like vhci-hcd (`SET_CONFIGURATION`, one interrupt IN request
+kept pending) and does what the kernel's class driver would: for an Xbox 360 pad (interface
+FF/5D/01), `xpad`'s evdev mapping (same name, ids, buttons, axes with Y inverted, fuzz and flat) on a
+uinput device, and force feedback uploaded to that device (`FF_RUMBLE` effects, gain, timed and
+repeated plays, combined like `ff-memless`) turned into the pad's rumble command on EP 0x01. The
+device model and the link don't know the difference; devices without a driver in `uinput.rs` are
+refused (`ErrorKind::Unsupported`). `plug` returns once the configuration was accepted.
 
 ## usbip-win2 compatibility
 

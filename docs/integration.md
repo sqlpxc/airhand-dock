@@ -19,7 +19,7 @@ For Airhand the crate is the natural fit:
 ```toml
 # client/src-tauri/Cargo.toml
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
-airhand-dock = { git = "https://github.com/sqlpxc/airhand-dock", tag = "v0.1.0" }
+airhand-dock = { git = "https://github.com/sqlpxc/airhand-dock", tag = "v0.2.0" }
 ```
 
 It uses `windows-sys` 0.61 (as Airhand does), `log`, and `libc` on Linux; no async runtime.
@@ -36,8 +36,9 @@ struct Gamepads {
 ```
 
 1. **Capability**: `Dock::status(BackendKind::Auto)` says whether gamepads can work on this host
-   without side effects. When `available` is false, `problem` explains why (usbip-win2 missing,
-   root needed on Linux); report that to the controller (as a `Problem`-style enum, not text).
+   without side effects. When `available` is false, `reason` says why as an `ErrorKind`
+   (`BackendUnavailable`: usbip-win2 / vhci-hcd / uinput missing; `PermissionDenied`: no access
+   on Linux) and `problem` in English; report the kind to the controller (an enum, not text).
 2. **Session asks for a gamepad**: open the dock if needed and `dock.plug(&pad)`. Plugging blocks
    (typically tens of milliseconds, at most `DockOptions::attach_timeout`); run it off the session's
    network task, like other blocking host work.
@@ -62,6 +63,11 @@ struct Gamepads {
 
 ## Linux notes
 
-- `vhci-hcd` must be loaded, and attaching needs root (vhci-hcd's sysfs `attach` file is writable
-  by root only). A host without root can still use the export backend and `sudo usbip attach`.
-- The pad binds the kernel's `xpad` driver and appears as `/dev/input/event*` / `js*`.
+- As root, pads are attached through `vhci-hcd` (it must be loaded) and bind the kernel's `xpad`
+  driver.
+- Airhand's Linux host runs as the desktop user, so `BackendKind::Auto` picks the uinput backend:
+  the dock drives the pad itself and creates the same evdev device `xpad` would (name, ids, buttons,
+  axes, rumble). It needs read/write access to `/dev/uinput`, which Steam's `steam-devices` rules
+  grant to the user at the seat; otherwise a udev rule does (see the README).
+- Either way the pad appears as `/dev/input/event*` / `js*`, and SDL, Steam and Proton treat it as an
+  Xbox 360 controller.
