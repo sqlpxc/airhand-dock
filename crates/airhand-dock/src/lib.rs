@@ -1,0 +1,45 @@
+//! # airhand-dock
+//!
+//! Virtual USB devices for remote control: a program feeds a virtual device (a wired Xbox 360
+//! controller to start with) and the OS sees real hardware, so games read it through XInput,
+//! DirectInput, Windows.Gaming.Input, SDL or evdev like any other pad.
+//!
+//! Devices are served over USB/IP and attached by the OS's virtual host controller:
+//! [usbip-win2](https://github.com/vadimgrn/usbip-win2) on Windows (a signed kernel driver, no
+//! driver of our own), the kernel's `vhci-hcd` on Linux. All device logic runs in user space.
+//!
+//! ```no_run
+//! use airhand_dock::{Buttons, Dock, GamepadState, Xbox360};
+//!
+//! let dock = Dock::new()?;
+//! let pad = Xbox360::new();
+//! let plugged = dock.plug(&pad)?;
+//! pad.on_output(|out| println!("rumble {} / {}", out.large_motor, out.small_motor));
+//! pad.set_state(&GamepadState { buttons: Buttons::A, ..Default::default() });
+//! drop(plugged); // unplugs the pad
+//! # Ok::<(), airhand_dock::Error>(())
+//! ```
+//!
+//! ## Layers
+//!
+//! * [`usb`]: a device model ([`UsbDevice`]) independent of how the device is transported.
+//! * [`usbip`]: the USB/IP protocol and a link that serves one device's URBs.
+//! * backends (chosen through [`DockOptions`]): attach served devices to the OS.
+//! * [`devices`]: built-in devices. New kinds (keyboard, mouse, camera, microphone) are new
+//!   [`UsbDevice`] implementations; nothing below them changes.
+
+#![warn(missing_debug_implementations)]
+
+mod backend;
+mod dock;
+mod error;
+pub mod usb;
+pub mod usbip;
+
+pub use backend::{Attached, BackendKind, BackendStatus};
+pub use dock::{Dock, DockOptions, Plugged};
+pub use error::{Error, ErrorKind, Result};
+pub use usb::{Pluggable, UsbDevice, VirtualDevice};
+
+/// Version of this library (`CARGO_PKG_VERSION`).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

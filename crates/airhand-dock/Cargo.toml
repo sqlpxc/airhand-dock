@@ -1,0 +1,36 @@
+[package]
+name = "airhand-dock"
+description = "Virtual USB devices (a wired Xbox 360 controller to start with) served over USB/IP and attached through usbip-win2 or Linux vhci-hcd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["usbip", "gamepad", "xinput", "virtual-device", "usb"]
+categories = ["hardware-support", "emulators"]
+
+[dependencies]
+log.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  # CM_Get_Device_Interface_List: finding usbip-win2's host controller
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Storage_FileSystem",
+  # DeviceIoControl with OVERLAPPED, so a stuck attach can time out
+  "Win32_System_IO",
+  "Win32_System_Threading",
+  # GetExtendedTcpTable: only the kernel's own connection may import a device
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true
