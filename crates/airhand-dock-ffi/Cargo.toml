@@ -1,0 +1,24 @@
+[package]
+name = "airhand-dock-ffi"
+description = "C ABI of airhand-dock: airhand_dock.dll / libairhand_dock.so and include/airhand_dock.h"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+# The library file is airhand_dock.{dll,so,lib,a}, matching include/airhand_dock.h.
+name = "airhand_dock"
+crate-type = ["cdylib", "staticlib"]
+# Doc tests and unit tests of a C ABI crate run in tests/.
+test = false
+doctest = false
+
+[dependencies]
+airhand-dock.workspace = true
+
+[lints]
+workspace = true
