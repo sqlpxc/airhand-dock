@@ -441,7 +441,14 @@ fn through_xpad() {
     // Buttons, sticks (Linux's Y axis points down: xpad inverts it) and triggers as evdev events.
     pad.set_state(&GamepadState { buttons: Buttons::A, ..Default::default() });
     input.wait(EV_KEY, BTN_A, 1);
-    pad.set_state(&GamepadState { left_x: 12345, left_y: 1000, right_trigger: 200, ..Default::default() });
+    // A stays held: its release is checked last, and xpad reports buttons before axes.
+    pad.set_state(&GamepadState {
+        buttons: Buttons::A,
+        left_x: 12345,
+        left_y: 1000,
+        right_trigger: 200,
+        ..Default::default()
+    });
     input.wait(EV_ABS, ABS_X, 12345);
     input.wait(EV_ABS, ABS_Y, -1001);
     input.wait(EV_ABS, ABS_RZ, 200);
