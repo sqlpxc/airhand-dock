@@ -43,12 +43,28 @@ pub enum LinkEvent {
 ///
 /// # Threads and locks
 ///
-/// * [`poll_in`](UsbDevice::poll_in) runs while the link holds its send lock, so that taking a
-///   pending request, producing its data and writing the reply is one step. It must be quick and
+/// * [`poll_in`](UsbDevice::poll_in), [`iso_in`](UsbDevice::iso_in) and
+///   [`iso_out`](UsbDevice::iso_out) run while the link holds its send lock, so that taking a
+///   pending request, producing its data and writing the reply is one step. They must be quick and
 ///   must not call back into the link (for example [`VirtualDevice::notify_in`] of the same device).
+///   The isochronous hooks run on the connection's pacing thread.
 /// * The other hooks run on the connection's thread without link locks held, and may call
 ///   [`VirtualDevice::notify_in`]. While one runs the connection reads nothing else, so they
 ///   should not block for long either.
+///
+/// # Isochronous endpoints
+///
+/// The link plays the bus clock: it numbers frames from the start of the connection (1 ms at low
+/// and full speed, 125 µs microframes at high and super speed) and gives each isochronous packet the
+/// frame it occupies, one service interval (`2^(bInterval-1)` frames) after the previous one, as a
+/// host controller schedules requests submitted "as soon as possible". A request completes when its
+/// last frame has passed, and only then are its packets produced or delivered: in real time, with
+/// the freshest data. Frames the host left out (it submitted too late) are skipped: the next packet
+/// then carries a frame number further ahead.
+///
+/// A panic in [`iso_in`](UsbDevice::iso_in) or [`iso_out`](UsbDevice::iso_out) closes the
+/// connection, as one in a hook on the connection's thread does: the host sees the device go away
+/// rather than a stream that stops, and may import it again.
 pub trait UsbDevice: Send + Sync + 'static {
     /// Descriptors and the tables derived from them.
     fn info(&self) -> &DeviceInfo;
@@ -78,6 +94,20 @@ pub trait UsbDevice: Send + Sync + 'static {
     fn on_out(&self, endpoint: u8, data: &[u8]) -> bool {
         let _ = (endpoint, data);
         true
+    }
+
+    /// Isochronous IN endpoint `endpoint` sends its packet for `frame` (see the trait's
+    /// documentation). Write at most `buf.len()` bytes (the host's packet length) and return how
+    /// many; 0 is an empty packet. Called once per packet, in frame order.
+    fn iso_in(&self, endpoint: u8, frame: u64, buf: &mut [u8]) -> usize {
+        let _ = (endpoint, frame, buf);
+        0
+    }
+
+    /// The host's packet for `frame` on isochronous OUT endpoint `endpoint`, delivered when that
+    /// frame has passed. Called once per packet, in frame order.
+    fn iso_out(&self, endpoint: u8, frame: u64, data: &[u8]) {
+        let _ = (endpoint, frame, data);
     }
 
     /// Connection events.

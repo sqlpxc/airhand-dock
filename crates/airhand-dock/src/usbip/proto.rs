@@ -182,6 +182,51 @@ pub fn write_ret_submit(h: &mut [u8], seqnum: u32, status: i32, actual_length: u
     // start_frame, number_of_packets (0: not isochronous) and error_count stay zero.
 }
 
+/// Writes the RET_SUBMIT header of an isochronous transfer into `h[..48]`: `number_of_packets`
+/// descriptors (and, for IN, `actual_length` bytes of packed data before them) follow it.
+pub fn write_ret_submit_iso(
+    h: &mut [u8],
+    seqnum: u32,
+    status: i32,
+    actual_length: u32,
+    start_frame: u32,
+    number_of_packets: u32,
+    error_count: u32,
+) {
+    write_ret_submit(h, seqnum, status, actual_length);
+    put32(h, 28, start_frame);
+    put32(h, 32, number_of_packets);
+    put32(h, 36, error_count);
+}
+
+/// One `usbip_iso_packet_descriptor`: where a packet sits in the transfer buffer, how long it may
+/// be, how long it was and how it went.
+///
+/// In a RET_SUBMIT the packets' IN data is sent packed (no gaps, `actual_length` each) while
+/// `offset` keeps the value of the request; the client spreads the data back out
+/// (Linux `usbip_pad_iso`, usbip-win2 `fill_isoc_data`, which checks the offsets).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IsoPacket {
+    pub offset: u32,
+    pub length: u32,
+    pub actual_length: u32,
+    pub status: i32,
+}
+
+impl IsoPacket {
+    pub fn parse(b: &[u8; ISO_DESCRIPTOR_LEN]) -> Self {
+        Self { offset: be32(b, 0), length: be32(b, 4), actual_length: be32(b, 8), status: be32(b, 12) as i32 }
+    }
+
+    /// Writes the descriptor into `b[..16]`.
+    pub fn write(&self, b: &mut [u8]) {
+        put32(b, 0, self.offset);
+        put32(b, 4, self.length);
+        put32(b, 8, self.actual_length);
+        put32(b, 12, self.status as u32);
+    }
+}
+
 /// Writes a RET_UNLINK header into `h[..48]`.
 pub fn write_ret_unlink(h: &mut [u8], seqnum: u32, status: i32) {
     let h = &mut h[..HEADER_LEN];
@@ -322,6 +367,19 @@ mod tests {
         write_ret_unlink(&mut h, 5, -errno::ECONNRESET);
         assert_eq!(be32(&h, 0), RET_UNLINK);
         assert_eq!(be32(&h, 20) as i32, -104);
+
+        write_ret_submit_iso(&mut h, 9, 0, 960, 0x8000_0001, 10, 0);
+        assert_eq!((be32(&h, 0), be32(&h, 4), be32(&h, 24)), (RET_SUBMIT, 9, 960));
+        assert_eq!((be32(&h, 28), be32(&h, 32), be32(&h, 36)), (0x8000_0001, 10, 0));
+    }
+
+    #[test]
+    fn iso_packet_descriptors_round_trip() {
+        let p = IsoPacket { offset: 192, length: 96, actual_length: 94, status: -errno::EPIPE };
+        let mut b = [0u8; ISO_DESCRIPTOR_LEN];
+        p.write(&mut b);
+        assert_eq!(b, [0, 0, 0, 192, 0, 0, 0, 96, 0, 0, 0, 94, 0xFF, 0xFF, 0xFF, 0xE0]);
+        assert_eq!(IsoPacket::parse(&b), p);
     }
 
     #[test]

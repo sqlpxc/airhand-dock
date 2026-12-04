@@ -1,5 +1,6 @@
-//! `airhand-dock`: backend status, a demo pad, and the sidecar mode (`serve`) through which other
-//! programs drive virtual devices over stdin/stdout. See `docs/sidecar.md` for the protocol.
+//! `airhand-dock`: backend status, a demo pad or microphone, and the sidecar mode (`serve`) through
+//! which other programs drive virtual devices over stdin/stdout. See `docs/sidecar.md` for the
+//! protocol.
 
 mod args;
 mod logger;
@@ -8,7 +9,7 @@ mod serve;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use airhand_dock::{Buttons, Dock, GamepadState, Xbox360};
+use airhand_dock::{Buttons, Dock, GamepadState, Microphone, MicrophoneConfig, Xbox360};
 
 use args::{Args, Command};
 
@@ -31,6 +32,7 @@ fn main() -> ExitCode {
             Ok(ExitCode::SUCCESS)
         }
         Command::Status => Ok(status(&args)),
+        Command::Demo if args.mic => demo_mic(&args).map(|()| ExitCode::SUCCESS),
         Command::Demo => demo(&args).map(|()| ExitCode::SUCCESS),
         Command::Serve => serve::run(&args).map(|()| ExitCode::SUCCESS),
     };
@@ -116,6 +118,45 @@ fn demo(args: &Args) -> Result<(), airhand_dock::Error> {
             ..Default::default()
         });
         std::thread::sleep(Duration::from_millis(4));
+    }
+    plugged.unplug();
+    println!("unplugged");
+    Ok(())
+}
+
+/// Plugs a microphone that plays a 440 Hz tone, beeping once a second, in real time.
+fn demo_mic(args: &Args) -> Result<(), airhand_dock::Error> {
+    let dock = Dock::with_options(args.options.clone())?;
+    let mic = Microphone::with_config(MicrophoneConfig::default().product("airhand-dock Demo Microphone"))?;
+    let plugged = dock.plug(&mic)?;
+    println!("plugged a microphone: {plugged:?}");
+    if let Some(addr) = plugged.attached().address.filter(|_| dock.backend() == airhand_dock::BackendKind::Export) {
+        println!("attach it with: usbip --tcp-port {} attach -r {} -b {}", addr.port(), addr.ip(), plugged.busid());
+    }
+    println!("playing a tone for {} s: record from \"airhand-dock Demo Microphone\"...", args.seconds);
+
+    let rate = mic.config().sample_rate as usize;
+    // Keep 40 ms queued, topped up every 5 ms, as a program forwarding live audio would.
+    let ahead = rate / 25;
+    let mut chunk = vec![0i16; rate / 100];
+    let mut written = 0usize;
+    let mut streaming = false;
+    let end = Instant::now() + Duration::from_secs(args.seconds);
+    while Instant::now() < end {
+        while mic.queued() < ahead {
+            for (i, s) in chunk.iter_mut().enumerate() {
+                let n = written + i;
+                let on = n % rate < rate * 3 / 10;
+                let v = (n as f64 * 440.0 * std::f64::consts::TAU / rate as f64).sin();
+                *s = if on { (v * 12_000.0) as i16 } else { 0 };
+            }
+            written += mic.write(&chunk);
+        }
+        if mic.is_streaming() != streaming {
+            streaming = !streaming;
+            println!("{}", if streaming { "a program is recording" } else { "nobody is recording" });
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
     plugged.unplug();
     println!("unplugged");

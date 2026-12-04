@@ -33,6 +33,7 @@ mod imp {
     use crate::error::{Error, ErrorKind, Result};
     use crate::usb::AnyDevice;
     use crate::usbip::DeviceId;
+    use crate::usbip::link::StartFrame;
     use crate::usbip::server::{Admission, Server};
 
     const HOST: &str = "127.0.0.1";
@@ -123,12 +124,22 @@ mod imp {
                 low_latency: options.low_latency,
                 attach_timeout: options.attach_timeout,
             };
+            backend.server.set_start_frame(backend.start_frame());
             backend.sweep();
             Ok(backend)
         }
 
         fn port(&self) -> u16 {
             self.server.local_addr().port()
+        }
+
+        /// The start frames isochronous replies need for the installed release (see [`StartFrame`]):
+        /// the server's, so every device served to this driver uses it.
+        fn start_frame(&self) -> StartFrame {
+            match &self.driver {
+                Driver::Ioctl(vhci) if vhci.bus_time_is_interrupt_time() => StartFrame::InterruptTime,
+                _ => StartFrame::Zero,
+            }
         }
 
         /// Plugs out devices a crashed process left attached to a server in our port range that is
@@ -176,7 +187,12 @@ mod imp {
                 Driver::Exe(exe) => usbip_exe::attach(exe, &loc, self.attach_timeout),
             };
             match result {
-                Ok(port) => Ok(Attached { port: Some(port as u32), address: Some(self.server.local_addr()) }),
+                Ok(port) => {
+                    // The first attach may have told the family's releases apart. Streams start
+                    // well after enumeration, so this is in time for the first isochronous reply.
+                    self.server.set_start_frame(self.start_frame());
+                    Ok(Attached { port: Some(port as u32), address: Some(self.server.local_addr()) })
+                }
                 Err(e) => {
                     self.server.unexport(id, device);
                     device.0.link.kick();

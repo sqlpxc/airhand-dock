@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::usb::AnyDevice;
 use crate::usbip::DeviceId;
-use crate::usbip::link;
+use crate::usbip::link::{self, StartFrame, StartFrameSource};
 use crate::usbip::proto::{self, BUSID_LEN, DEVICE_RECORD_LEN, INTERFACE_RECORD_LEN, OP_COMMON_LEN};
 use crate::usbip::stream::Stream;
 
@@ -53,6 +53,8 @@ struct Shared {
     on_unknown: Option<UnknownImport>,
     handshakes: AtomicUsize,
     stopping: AtomicBool,
+    /// What isochronous replies of every connection report as their start frame.
+    start_frames: StartFrameSource,
 }
 
 pub(crate) struct Server {
@@ -76,6 +78,7 @@ impl Server {
             on_unknown,
             handshakes: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
+            start_frames: StartFrameSource::default(),
         });
         let accept = {
             let shared = shared.clone();
@@ -90,6 +93,13 @@ impl Server {
 
     pub(crate) fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// What isochronous replies report as their start frame (see [`StartFrame`]), from the next
+    /// reply on, in connections already running too. 0 until set.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn set_start_frame(&self, start_frame: StartFrame) {
+        self.shared.start_frames.set(start_frame);
     }
 
     /// Makes `device` importable as `id`.
@@ -252,7 +262,7 @@ fn connection(shared: &Shared, mut stream: TcpStream) -> io::Result<()> {
                     Stream::Unix(_) => None,
                 }
             );
-            link::serve(&*device.0, wrapped, generation)
+            link::serve(&*device.0, wrapped, generation, Some(&shared.start_frames))
         }
         _ => {
             log::debug!("unexpected USB/IP request {code:#06x}, closing");

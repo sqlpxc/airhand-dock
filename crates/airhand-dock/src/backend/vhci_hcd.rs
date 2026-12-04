@@ -128,7 +128,8 @@ impl Backend for VhciHcd {
             .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "the device is already connected to a host"))?;
         let core = device.0.clone();
         let spawned = thread::Builder::new().name(format!("ahd-vhci-{id}")).stack_size(256 * 1024).spawn(move || {
-            if let Err(e) = link::serve(&*core, stream, generation) {
+            // Linux's class drivers do not look at isochronous start frames.
+            if let Err(e) = link::serve(&*core, stream, generation, None) {
                 log::debug!("vhci-hcd connection ended: {e}");
             }
         });

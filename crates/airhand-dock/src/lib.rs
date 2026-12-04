@@ -1,8 +1,9 @@
 //! # airhand-dock
 //!
-//! Virtual USB devices for remote control: a program feeds a virtual device (a wired Xbox 360
-//! controller to start with) and the OS sees real hardware, so games read it through XInput,
-//! DirectInput, Windows.Gaming.Input, SDL or evdev like any other pad.
+//! Virtual USB devices for remote control: a program feeds a virtual device and the OS sees real
+//! hardware. A wired Xbox 360 controller is read by games through XInput, DirectInput,
+//! Windows.Gaming.Input, SDL or evdev like any other pad; a USB microphone is a recording device
+//! for every program, through the OS's own audio class driver.
 //!
 //! Devices are served over USB/IP and attached by the OS's virtual host controller:
 //! [usbip-win2](https://github.com/vadimgrn/usbip-win2) on Windows (a signed kernel driver, no
@@ -27,8 +28,8 @@
 //! * [`usb`]: a device model ([`UsbDevice`]) independent of how the device is transported.
 //! * [`usbip`]: the USB/IP protocol and a link that serves one device's URBs.
 //! * backends (chosen through [`DockOptions`]): attach served devices to the OS.
-//! * [`devices`]: built-in devices. New kinds (keyboard, mouse, camera, microphone) are new
-//!   [`UsbDevice`] implementations; nothing below them changes.
+//! * [`devices`]: built-in devices. New kinds (keyboard, mouse, camera) are new [`UsbDevice`]
+//!   implementations; nothing below them changes.
 
 #![warn(missing_debug_implementations)]
 
@@ -40,6 +41,8 @@ pub mod usb;
 pub mod usbip;
 
 pub use backend::{Attached, BackendKind, BackendStatus};
+#[cfg(feature = "microphone")]
+pub use devices::microphone::{Microphone, MicrophoneConfig, MicrophoneControls};
 #[cfg(feature = "xbox360")]
 pub use devices::xbox360::{Buttons, GamepadState, Xbox360, Xbox360Output};
 pub use dock::{Dock, DockOptions, Plugged};

@@ -1,5 +1,6 @@
 //! Runs `airhand-dock serve` as another program would, and plays the USB/IP client against the
-//! device it plugs: `set` must reach the host, and rumble from the host must come back as an event.
+//! devices it plugs: `set` must reach the host, rumble from the host must come back as an event, and
+//! samples given with `pcm` must come out of the microphone's isochronous stream.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -59,6 +60,21 @@ fn submit(s: &mut TcpStream, seq: u32, ep: u32, dir_in: bool, len: u32, setup: [
     s.write_all(&h).unwrap();
 }
 
+/// Imports `busid` from the USB/IP server at `address`.
+fn import(address: &str, busid: &str) -> TcpStream {
+    let mut s = TcpStream::connect(address).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut import = vec![0x01, 0x11, 0x80, 0x03, 0, 0, 0, 0];
+    let mut id = [0u8; 32];
+    id[..busid.len()].copy_from_slice(busid.as_bytes());
+    import.extend_from_slice(&id);
+    s.write_all(&import).unwrap();
+    let mut rep = [0u8; 8 + 312];
+    s.read_exact(&mut rep).unwrap();
+    assert_eq!(be32(&rep, 4), 0, "import accepted");
+    s
+}
+
 /// RET_SUBMIT: (seqnum, data).
 fn reply(s: &mut TcpStream, with_data: bool) -> (u32, Vec<u8>) {
     let mut h = [0u8; 48];
@@ -73,24 +89,13 @@ fn reply(s: &mut TcpStream, with_data: bool) -> (u32, Vec<u8>) {
 fn drives_a_pad_through_stdin_and_stdout() {
     let mut sidecar = Sidecar::start();
     let hello = sidecar.ask("hello");
-    assert!(hello.starts_with("ok 1 ") && hello.ends_with(" export"), "{hello}");
+    assert!(hello.starts_with("ok 2 ") && hello.ends_with(" export"), "{hello}");
 
     // ok <id> <busid> <port> <address>
     let plug = sidecar.ask("plug x360");
     let fields: Vec<&str> = plug.split(' ').collect();
     assert_eq!((fields[0], fields[1], fields[3]), ("ok", "1", "-"), "{plug}");
-    let (busid, address) = (fields[2].to_owned(), fields[4].to_owned());
-
-    let mut s = TcpStream::connect(&address).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut import = vec![0x01, 0x11, 0x80, 0x03, 0, 0, 0, 0];
-    let mut id = [0u8; 32];
-    id[..busid.len()].copy_from_slice(busid.as_bytes());
-    import.extend_from_slice(&id);
-    s.write_all(&import).unwrap();
-    let mut rep = [0u8; 8 + 312];
-    s.read_exact(&mut rep).unwrap();
-    assert_eq!(be32(&rep, 4), 0, "import accepted");
+    let mut s = import(fields[4], fields[2]);
 
     submit(&mut s, 2, 0, false, 0, [0x00, 0x09, 1, 0, 0, 0, 0, 0], &[]);
     reply(&mut s, false);
@@ -120,4 +125,46 @@ fn drives_a_pad_through_stdin_and_stdout() {
     assert!(status.success());
     let mut rest = Vec::new();
     assert_eq!(s.read_to_end(&mut rest).unwrap(), 0, "the device went away");
+}
+
+#[test]
+fn feeds_a_microphone_through_stdin() {
+    let mut sidecar = Sidecar::start();
+    let plug = sidecar.ask("plug mic rate=8000 serial=SC1 name=Sidecar Microphone");
+    let fields: Vec<&str> = plug.split(' ').collect();
+    assert_eq!((fields[0], fields[1]), ("ok", "1"), "{plug}");
+    let mut s = import(fields[4], fields[2]);
+    submit(&mut s, 2, 0, false, 0, [0x00, 0x09, 1, 0, 0, 0, 0, 0], &[]);
+    reply(&mut s, false);
+    // Streaming on, then 8 ms of a ramp (8 kHz: 8 samples per 1 ms packet).
+    submit(&mut s, 4, 0, false, 0, [0x01, 0x0B, 1, 0, 1, 0, 0, 0], &[]);
+    reply(&mut s, false);
+    let hex: String = (1..=64i16).flat_map(|v| v.to_le_bytes()).map(|b| format!("{b:02x}")).collect();
+    sidecar.send(&format!("pcm 1 {hex}"));
+    assert!(sidecar.ask("get 1").starts_with("ok "), "pcm answers nothing; get answers once");
+
+    // One isochronous request of 8 packets of 16 bytes.
+    let mut h = vec![0u8; 48];
+    h[0..4].copy_from_slice(&1u32.to_be_bytes());
+    h[4..8].copy_from_slice(&6u32.to_be_bytes());
+    h[12..16].copy_from_slice(&1u32.to_be_bytes());
+    h[16..20].copy_from_slice(&1u32.to_be_bytes());
+    h[24..28].copy_from_slice(&128u32.to_be_bytes());
+    h[32..36].copy_from_slice(&8u32.to_be_bytes());
+    for i in 0..8u32 {
+        h.extend_from_slice(&(i * 16).to_be_bytes());
+        h.extend_from_slice(&16u32.to_be_bytes());
+        h.extend_from_slice(&[0; 8]);
+    }
+    s.write_all(&h).unwrap();
+    let mut head = [0u8; 48];
+    s.read_exact(&mut head).unwrap();
+    assert_eq!((be32(&head, 4), be32(&head, 24), be32(&head, 32)), (6, 128, 8));
+    let mut data = vec![0u8; 128 + 8 * 16];
+    s.read_exact(&mut data).unwrap();
+    let samples: Vec<i16> = data[..128].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    assert_eq!(samples, (1..=64).collect::<Vec<i16>>());
+
+    assert_eq!(sidecar.ask("quit"), "ok");
+    assert!(sidecar.child.wait().unwrap().success());
 }

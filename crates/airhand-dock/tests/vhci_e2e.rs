@@ -13,6 +13,9 @@
 //!   (import handshake, then the connected socket to vhci-hcd): the server path usbip-win2 uses.
 //! - `through_xpad`: the kernel's own Xbox 360 driver binds the pad; input arrives as evdev events
 //!   and force feedback comes back as rumble. Skipped where the xpad module does not exist.
+//! - `through_snd_usb_audio`: the kernel's USB audio driver binds a microphone, ALSA lists it, and
+//!   `arecord` (if installed) records the tone fed into it. Skipped where snd-usb-audio does not
+//!   exist.
 
 #![cfg(target_os = "linux")]
 
@@ -25,7 +28,10 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use airhand_dock::{BackendKind, Buttons, Dock, DockOptions, GamepadState, Plugged, Xbox360, Xbox360Output};
+use airhand_dock::{
+    BackendKind, Buttons, Dock, DockOptions, GamepadState, Microphone, MicrophoneConfig, Plugged, Xbox360,
+    Xbox360Output,
+};
 
 const VHCI: &str = "/sys/devices/platform/vhci_hcd.0";
 
@@ -79,29 +85,39 @@ struct DisconnectClaim {
 
 /// Waits for a configured 045E:028E device under vhci-hcd; returns its sysfs directory.
 fn wait_for_pad() -> PathBuf {
+    wait_for_device("045e", "028e")
+}
+
+/// Waits for a configured `vendor`:`product` device under vhci-hcd; returns its sysfs directory.
+fn wait_for_device(vendor: &str, product: &str) -> PathBuf {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let found = fs::read_dir("/sys/bus/usb/devices").unwrap().flatten().find_map(|e| {
             let path = fs::canonicalize(e.path()).ok()?;
             let read = |f: &str| fs::read_to_string(path.join(f)).ok().map(|s| s.trim().to_owned());
             let ours = path.to_string_lossy().contains("vhci_hcd")
-                && read("idVendor")? == "045e"
-                && read("idProduct")? == "028e"
+                && read("idVendor")? == vendor
+                && read("idProduct")? == product
                 && read("bConfigurationValue")? == "1";
             ours.then_some(path)
         });
         if let Some(found) = found {
             return found;
         }
-        assert!(Instant::now() < deadline, "the kernel never enumerated the pad");
+        assert!(Instant::now() < deadline, "the kernel never enumerated {vendor}:{product}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
 /// The driver bound to interface 0 of the pad, if any.
 fn interface_driver(sysfs: &Path) -> Option<String> {
+    bound_driver(sysfs, 0)
+}
+
+/// The driver bound to `interface` of a device, if any.
+fn bound_driver(sysfs: &Path, interface: u8) -> Option<String> {
     let name = sysfs.file_name()?.to_string_lossy().into_owned();
-    let link = fs::read_link(sysfs.join(format!("{name}:1.0")).join("driver")).ok()?;
+    let link = fs::read_link(sysfs.join(format!("{name}:1.{interface}")).join("driver")).ok()?;
     Some(link.file_name()?.to_string_lossy().into_owned())
 }
 
@@ -462,4 +478,79 @@ fn through_xpad() {
     drop(input);
     plugged.unplug();
     assert!(gone(&sysfs), "the kernel still has the pad after unplugging");
+}
+
+#[test]
+#[ignore = "needs root and vhci-hcd"]
+fn through_snd_usb_audio() {
+    if !Command::new("modprobe").arg("snd-usb-audio").status().is_ok_and(|s| s.success()) {
+        println!("skipped: this kernel has no snd-usb-audio driver");
+        return;
+    }
+    let dock = vhci_dock();
+    let mic = Microphone::with_config(MicrophoneConfig::default().product("airhand-dock E2E Microphone")).unwrap();
+    let plugged = dock.plug(&mic).unwrap();
+    let sysfs = wait_for_device("1d6b", "0101");
+    assert_eq!(fs::read_to_string(sysfs.join("product")).unwrap().trim(), "airhand-dock E2E Microphone");
+
+    // snd-usb-audio binds both audio interfaces and registers an ALSA card.
+    let name = sysfs.file_name().unwrap().to_string_lossy().into_owned();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let card = loop {
+        let card = fs::read_dir(sysfs.join(format!("{name}:1.0")).join("sound")).ok().and_then(|d| {
+            d.flatten().find_map(|e| e.file_name().to_string_lossy().strip_prefix("card")?.parse::<u32>().ok())
+        });
+        if let Some(card) = card {
+            break card;
+        }
+        assert!(Instant::now() < deadline, "no ALSA card for the microphone");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(bound_driver(&sysfs, 0).as_deref(), Some("snd-usb-audio"));
+    assert_eq!(bound_driver(&sysfs, 1).as_deref(), Some("snd-usb-audio"));
+    println!("ALSA card {card}");
+
+    // A 1 kHz tone, recorded through ALSA.
+    let feeding = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let feeder = {
+        let (mic, feeding) = (mic.clone(), feeding.clone());
+        std::thread::spawn(move || {
+            let mut n = 0usize;
+            let mut chunk = [0i16; 480];
+            while feeding.load(std::sync::atomic::Ordering::Relaxed) {
+                while mic.queued() < 1920 {
+                    for s in &mut chunk {
+                        *s = ((n as f64 * 1000.0 * std::f64::consts::TAU / 48_000.0).sin() * 16_000.0) as i16;
+                        n += 1;
+                    }
+                    mic.write(&chunk);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+    let device = format!("hw:{card},0");
+    let recorded = Command::new("arecord")
+        .args(["-q", "-D", &device, "-f", "S16_LE", "-r", "48000", "-c", "1", "-d", "2", "-t", "raw"])
+        .output();
+    feeding.store(false, std::sync::atomic::Ordering::Relaxed);
+    feeder.join().unwrap();
+    match recorded {
+        Ok(out) if out.status.success() => {
+            let samples: Vec<i16> = out.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+            println!("recorded {} samples", samples.len());
+            assert!(samples.len() >= 90_000, "too little audio: {}", samples.len());
+            // Past the first 100 ms: the tone at full level, repeating every 48 samples (1 kHz).
+            let voice = &samples[4800..];
+            let peak = voice.iter().map(|v| v.unsigned_abs()).max().unwrap();
+            assert!((15_000..=16_500).contains(&peak), "the tone came out at {peak}");
+            let drift = voice.windows(49).map(|w| (i32::from(w[0]) - i32::from(w[48])).abs()).max().unwrap();
+            assert!(drift < 200, "not a clean 1 kHz tone (period mismatch {drift})");
+        }
+        Ok(out) => panic!("arecord failed: {}", String::from_utf8_lossy(&out.stderr)),
+        Err(e) => println!("skipped recording: arecord is not available ({e})"),
+    }
+
+    plugged.unplug();
+    assert!(gone(&sysfs), "the kernel still has the microphone after unplugging");
 }

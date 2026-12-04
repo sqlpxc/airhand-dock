@@ -9,7 +9,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::time::Duration;
 
-use airhand_dock::{BackendKind, Buttons, Dock, DockOptions, Error, ErrorKind, GamepadState, Plugged, Xbox360};
+use airhand_dock::{
+    BackendKind, Buttons, Dock, DockOptions, Error, ErrorKind, GamepadState, Microphone, MicrophoneConfig, Plugged,
+    Xbox360,
+};
 
 pub const AHD_API_VERSION: u32 = 1;
 
@@ -436,3 +439,196 @@ pub unsafe extern "C" fn ahd_x360_unplug(pad: *mut ahd_x360) {
         drop(pad);
     }));
 }
+
+// ---- Microphone --------------------------------------------------------------------------------
+
+#[repr(C)]
+pub struct ahd_mic_options {
+    pub struct_size: u32,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub reserved: [u8; 3],
+    pub buffer_ms: u32,
+    pub product: *const c_char,
+    pub serial: *const c_char,
+}
+
+#[repr(C)]
+pub struct ahd_mic_status {
+    pub struct_size: u32,
+    pub queued: u32,
+    pub capacity: u32,
+    pub streaming: u8,
+    pub connected: u8,
+    pub muted: u8,
+    pub reserved: u8,
+    pub volume_db: f32,
+}
+
+/// The microphone behind an `ahd_mic*`.
+pub struct ahd_mic {
+    mic: Microphone,
+    plugged: Plugged,
+    busid: String,
+    channels: usize,
+}
+
+/// # Safety
+/// `options` is null or points at writable memory for an `ahd_mic_options`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahd_mic_options_init(options: *mut ahd_mic_options) {
+    let d = MicrophoneConfig::default();
+    // SAFETY: the caller passes a valid pointer or null.
+    if let Some(o) = unsafe { options.as_mut() } {
+        *o = ahd_mic_options {
+            struct_size: size_of::<ahd_mic_options>() as u32,
+            sample_rate: d.sample_rate,
+            channels: d.channels,
+            reserved: [0; 3],
+            buffer_ms: d.buffer.as_millis() as u32,
+            product: ptr::null(),
+            serial: ptr::null(),
+        };
+    }
+}
+
+/// A string option: `None` for null, an error message for invalid UTF-8.
+///
+/// # Safety
+/// `s` is null or a NUL-terminated string.
+unsafe fn opt_str<'a>(s: *const c_char, what: &str) -> Result<Option<&'a str>, String> {
+    if s.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: the caller guarantees a NUL-terminated string.
+    unsafe { CStr::from_ptr(s) }.to_str().map(Some).map_err(|_| format!("{what} is not UTF-8"))
+}
+
+/// # Safety
+/// `dock` is a live handle; `options` null or valid (strings null or NUL terminated); `out` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahd_mic_plug(
+    dock: *mut ahd_dock,
+    options: *const ahd_mic_options,
+    out: *mut *mut ahd_mic,
+) -> i32 {
+    guard(|| {
+        // SAFETY: the caller passes a live handle or null.
+        let Some(dock) = (unsafe { dock.as_ref() }) else { return invalid("dock is NULL") };
+        if out.is_null() {
+            return invalid("out is NULL");
+        }
+        let mut config = MicrophoneConfig::default();
+        // SAFETY: the caller passes a valid pointer or null.
+        if let Some(o) = unsafe { options.as_ref() } {
+            if (o.struct_size as usize) < size_of::<ahd_mic_options>() {
+                return invalid("ahd_mic_options.struct_size is too small");
+            }
+            if o.sample_rate != 0 {
+                config = config.sample_rate(o.sample_rate);
+            }
+            if o.channels != 0 {
+                config = config.channels(o.channels);
+            }
+            if o.buffer_ms != 0 {
+                config = config.buffer(Duration::from_millis(u64::from(o.buffer_ms)));
+            }
+            // SAFETY: forwarded from the caller.
+            match unsafe { (opt_str(o.product, "product"), opt_str(o.serial, "serial")) } {
+                (Ok(product), Ok(serial)) => {
+                    if let Some(p) = product {
+                        config = config.product(p);
+                    }
+                    if let Some(s) = serial {
+                        config = config.serial(s);
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => return invalid(&e),
+            }
+        }
+        let channels = usize::from(config.channels);
+        let mic = match Microphone::with_config(config) {
+            Ok(m) => m,
+            Err(e) => return fail(&e),
+        };
+        match dock.dock.plug(&mic) {
+            Ok(plugged) => {
+                let busid = plugged.busid();
+                // SAFETY: checked non-null above.
+                unsafe { *out = Box::into_raw(Box::new(ahd_mic { mic, plugged, busid, channels })) };
+                AHD_OK
+            }
+            Err(e) => fail(&e),
+        }
+    })
+}
+
+/// # Safety
+/// `mic` is a live handle; `samples` holds `frames` times the channel count values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahd_mic_write(mic: *mut ahd_mic, samples: *const i16, frames: usize) -> i32 {
+    guard(|| {
+        // SAFETY: the caller passes a live handle or null.
+        let Some(mic) = (unsafe { mic.as_ref() }) else { return invalid("mic is NULL") };
+        if frames == 0 {
+            return 0;
+        }
+        if samples.is_null() {
+            return invalid("samples is NULL");
+        }
+        let Some(len) = frames.checked_mul(mic.channels) else { return invalid("too many frames") };
+        // SAFETY: the caller guarantees `frames * channels` samples.
+        let samples = unsafe { std::slice::from_raw_parts(samples, len) };
+        mic.mic.write(samples).min(i32::MAX as usize) as i32
+    })
+}
+
+/// # Safety
+/// `mic` is a live handle and `out` valid with `struct_size` set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahd_mic_get_status(mic: *const ahd_mic, out: *mut ahd_mic_status) -> i32 {
+    guard(|| {
+        // SAFETY: the caller passes valid pointers or null.
+        let (Some(mic), Some(out)) = (unsafe { mic.as_ref() }, unsafe { out.as_mut() }) else {
+            return invalid("mic or out is NULL");
+        };
+        if (out.struct_size as usize) < size_of::<ahd_mic_status>() {
+            return invalid("ahd_mic_status.struct_size is too small");
+        }
+        let controls = mic.mic.controls();
+        out.queued = mic.mic.queued() as u32;
+        out.capacity = mic.mic.capacity() as u32;
+        out.streaming = u8::from(mic.mic.is_streaming());
+        out.connected = u8::from(mic.plugged.is_connected());
+        out.muted = u8::from(controls.muted);
+        out.reserved = 0;
+        out.volume_db = controls.volume_db;
+        AHD_OK
+    })
+}
+
+/// # Safety
+/// `mic` is a live handle; `buf` null or valid for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahd_mic_busid(mic: *const ahd_mic, buf: *mut c_char, len: usize) -> usize {
+    // SAFETY: the caller passes a live handle or null.
+    match unsafe { mic.as_ref() } {
+        // SAFETY: forwarded from the caller.
+        Some(mic) => unsafe { copy_out(mic.busid.as_bytes(), buf, len) },
+        None => 0,
+    }
+}
+
+/// # Safety
+/// `mic` is null or a handle from `ahd_mic_plug` that is not used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahd_mic_unplug(mic: *mut ahd_mic) {
+    if !mic.is_null() {
+        // SAFETY: the handle came from Box::into_raw in ahd_mic_plug.
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(mic) })));
+    }
+}
+
+const _: () = {
+    assert!(size_of::<ahd_mic_status>() == 20);
+};

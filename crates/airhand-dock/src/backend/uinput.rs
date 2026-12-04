@@ -360,7 +360,7 @@ mod imp {
             let core = device.0.clone();
             let served =
                 thread::Builder::new().name(format!("ahd-link-{id}")).stack_size(256 * 1024).spawn(move || {
-                    if let Err(e) = link::serve(&*core, stream, generation) {
+                    if let Err(e) = link::serve(&*core, stream, generation, None) {
                         log::debug!("uinput device connection ended: {e}");
                     }
                 });

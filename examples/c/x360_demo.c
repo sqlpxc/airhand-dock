@@ -1,6 +1,7 @@
 /*
  * Plugs a virtual Xbox 360 controller, moves the left stick in a circle and presses A for a few
- * seconds, printing rumble from the host. Also the C API smoke test run in CI.
+ * seconds, printing rumble from the host; then plugs a microphone and plays a tone into it for a
+ * few seconds. Also the C API smoke test run in CI.
  *
  *   x360_demo            native backend (usbip-win2 / vhci-hcd)
  *   x360_demo export     USB/IP server on 127.0.0.1:0 only (no driver needed)
@@ -94,6 +95,41 @@ int main(int argc, char **argv) {
     printf("last output: rumble %u/%u, player %u; %d callback(s)\n", out.large_motor, out.small_motor, out.player,
            calls);
     ahd_x360_unplug(pad);
+    printf("unplugged\n");
+
+    /* A microphone playing 440 Hz, kept 40 ms ahead as a live source would. */
+    if (!check(ahd_dock_open(&options, &dock), "ahd_dock_open")) return 1;
+    ahd_mic_options mic_options;
+    ahd_mic_options_init(&mic_options);
+    mic_options.product = "airhand-dock C Demo Microphone";
+    ahd_mic *mic = NULL;
+    if (!check(ahd_mic_plug(dock, &mic_options, &mic), "ahd_mic_plug")) return 1;
+    ahd_dock_close(dock);
+    ahd_mic_busid(mic, busid, sizeof busid);
+    printf("plugged a microphone as %s\n", busid);
+    if (ahd_mic_write(mic, NULL, 1) != AHD_E_INVALID_ARGUMENT) return 1;
+
+    int16_t tone[480];
+    long sample = 0;
+    ahd_mic_status mic_status;
+    memset(&mic_status, 0, sizeof mic_status);
+    mic_status.struct_size = sizeof mic_status;
+    for (int i = 0; i < frames; i++) {
+        if (!check(ahd_mic_get_status(mic, &mic_status), "ahd_mic_get_status")) return 1;
+        while (mic_status.queued < 1920) {
+            for (int n = 0; n < 480; n++, sample++) tone[n] = (int16_t)(sin(sample * 0.0575958) * 8000);
+            int32_t taken = ahd_mic_write(mic, tone, 480);
+            if (taken < 0) {
+                check(taken, "ahd_mic_write");
+                return 1;
+            }
+            mic_status.queued += (uint32_t)taken;
+        }
+        sleep_ms(10);
+    }
+    printf("microphone: %u of %u frames queued, streaming %u, muted %u, volume %.1f dB\n", mic_status.queued,
+           mic_status.capacity, mic_status.streaming, mic_status.muted, mic_status.volume_db);
+    ahd_mic_unplug(mic);
     printf("unplugged\n");
     return 0;
 }
