@@ -63,6 +63,12 @@ struct Gamepads {
    device about a second later. Programs lose a recording device that is unplugged, so keep it
    plugged while the controller may still want it (for example from its first "microphone on"
    until its session ends) and write nothing in between: it is a muted microphone then.
+   The first time a computer sees the microphone (a serial it has never seen), Windows sets the
+   device up: its recording device appears after about a second, is disabled for about two
+   seconds a moment later, then comes back for good, and programs that opened it in between lose
+   it. A device instance known to PnP (`USB\VID_xxxx&PID_xxxx\<serial>`, present or not) skips
+   this, so a program can tell the two cases apart and wait for the first one to settle (Airhand
+   waits for the recording device to come back, at most about 6 s) before calling it ready.
 3. **Audio**: decode the controller's audio to 48 kHz mono and keep a few tens of milliseconds
    queued (`queued()`, `write()` / `write_f32()`): the queue empties in real time whether or not a
    program records, so the latency stays what you keep queued, and a dry queue is silence. Write
