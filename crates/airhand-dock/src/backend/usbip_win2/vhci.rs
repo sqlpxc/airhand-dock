@@ -199,6 +199,14 @@ impl Vhci {
         layouts.iter().map(|l| l.name).collect::<Vec<_>>().join(" or ")
     }
 
+    /// Whether the driver's companion filter answers class drivers' `QueryBusTime` with the
+    /// interrupt time in milliseconds, which only 0.9.8.1 does (the others count calls from 0; see
+    /// `StartFrame` in the link). Until an attach has narrowed the family down, its first release
+    /// is assumed.
+    pub(crate) fn bus_time_is_interrupt_time(&self) -> bool {
+        self.family.layouts[self.plugin.load(Ordering::Relaxed)] == layout::V0_9_8_1
+    }
+
     /// The imported devices: (port, location).
     pub(crate) fn imported(&self) -> Result<Vec<(i32, Location)>> {
         self.list().map_err(|e| e.into_error("listing usbip-win2's devices"))

@@ -33,6 +33,7 @@ mod imp {
     use crate::error::{Error, ErrorKind, Result};
     use crate::usb::AnyDevice;
     use crate::usbip::DeviceId;
+    use crate::usbip::link::StartFrame;
     use crate::usbip::server::{Admission, Server};
 
     const HOST: &str = "127.0.0.1";
@@ -131,6 +132,14 @@ mod imp {
             self.server.local_addr().port()
         }
 
+        /// The start frames isochronous replies need for the installed release (see [`StartFrame`]).
+        fn start_frame(&self) -> StartFrame {
+            match &self.driver {
+                Driver::Ioctl(vhci) if vhci.bus_time_is_interrupt_time() => StartFrame::InterruptTime,
+                _ => StartFrame::Zero,
+            }
+        }
+
         /// Plugs out devices a crashed process left attached to a server in our port range that is
         /// gone now. Servers that still answer belong to another live process and are left alone.
         fn sweep(&self) {
@@ -170,13 +179,19 @@ mod imp {
         fn attach(&self, id: DeviceId, device: &AnyDevice) -> Result<Attached> {
             let loc = location(self.port(), &id.to_string());
             self.server.export(id, device.clone());
+            device.0.link.set_start_frame(self.start_frame());
             let refused = self.refusals.load(Ordering::Relaxed);
             let result = match &self.driver {
                 Driver::Ioctl(vhci) => vhci.attach(&loc, self.low_latency, self.attach_timeout),
                 Driver::Exe(exe) => usbip_exe::attach(exe, &loc, self.attach_timeout),
             };
             match result {
-                Ok(port) => Ok(Attached { port: Some(port as u32), address: Some(self.server.local_addr()) }),
+                Ok(port) => {
+                    // The first attach may have told the family's releases apart. Streams start
+                    // well after enumeration, so this is in time for the first isochronous reply.
+                    device.0.link.set_start_frame(self.start_frame());
+                    Ok(Attached { port: Some(port as u32), address: Some(self.server.local_addr()) })
+                }
                 Err(e) => {
                     self.server.unexport(id, device);
                     device.0.link.kick();

@@ -3,6 +3,8 @@
 //! Descriptors are kept as the exact bytes a real device returns: they are built once when the
 //! device is created and served by slicing, so answering GET_DESCRIPTOR never allocates.
 
+use std::time::Duration;
+
 use crate::error::{Error, ErrorKind, Result};
 use crate::usb::descriptor_type;
 
@@ -15,6 +17,17 @@ pub enum Speed {
     Full = 2,
     High = 3,
     Super = 5,
+}
+
+impl Speed {
+    /// One bus frame, the unit of isochronous frame numbers: 1 ms at low and full speed, a 125 µs
+    /// microframe at high and super speed.
+    pub const fn frame(self) -> Duration {
+        match self {
+            Self::Low | Self::Full => Duration::from_millis(1),
+            Self::High | Self::Super => Duration::from_micros(125),
+        }
+    }
 }
 
 /// Transfer type of an endpoint (`bmAttributes` bits 0..1).
@@ -36,6 +49,14 @@ pub struct EndpointInfo {
     pub interval: u8,
     /// Interface number the endpoint belongs to.
     pub interface: u8,
+}
+
+impl EndpointInfo {
+    /// Frames between two packets of an isochronous endpoint: `2^(bInterval-1)`, with `bInterval`
+    /// taken as 1-16 (USB 2.0 §9.6.6).
+    pub fn iso_period(&self) -> u64 {
+        1 << (self.interval.clamp(1, 16) - 1)
+    }
 }
 
 /// Language ID list returned for string index 0: US English only.
@@ -204,6 +225,11 @@ impl DeviceInfo {
         self.config[7] & 0x40 != 0
     }
 
+    /// Whether any endpoint is isochronous (the link then paces transfers on a frame clock).
+    pub fn has_isochronous(&self) -> bool {
+        self.endpoints.iter().flatten().any(|e| e.kind == EndpointKind::Isochronous)
+    }
+
     /// Whether the configuration has this alternate setting of this interface.
     pub fn has_alternate(&self, interface: u8, alternate: u8) -> bool {
         self.alternates.contains(&(interface, alternate))
@@ -273,6 +299,11 @@ mod tests {
         assert_eq!(info.endpoint(0x02).unwrap().kind, EndpointKind::Bulk);
         assert!(info.endpoint(0x01).is_none() && info.endpoint(0x82).is_none());
         assert!(info.has_alternate(0, 0) && !info.has_alternate(0, 1));
+        assert!(!info.has_isochronous());
+        assert_eq!(EndpointInfo { interval: 4, ..ep }.iso_period(), 8);
+        assert_eq!(EndpointInfo { interval: 0, ..ep }.iso_period(), 1);
+        assert_eq!(Speed::Full.frame(), Duration::from_millis(1));
+        assert_eq!(Speed::High.frame(), Duration::from_micros(125));
         assert_eq!(info.interface_classes().collect::<Vec<_>>(), [(3, 0, 0)]);
         assert_eq!(info.interface_descriptor(0, 0x21).unwrap()[..2], [9, 0x21]);
         assert!(info.interface_descriptor(1, 0x21).is_none());

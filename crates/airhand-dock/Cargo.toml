@@ -1,6 +1,6 @@
 [package]
 name = "airhand-dock"
-description = "Virtual USB devices (a wired Xbox 360 controller to start with) served over USB/IP and attached through usbip-win2 or Linux vhci-hcd"
+description = "Virtual USB devices (a wired Xbox 360 controller, a USB microphone) served over USB/IP and attached through usbip-win2 or Linux vhci-hcd"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,13 +8,15 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 readme = "../../README.md"
-keywords = ["usbip", "gamepad", "xinput", "virtual-device", "usb"]
+keywords = ["usbip", "gamepad", "microphone", "virtual-device", "usb"]
 categories = ["hardware-support", "emulators"]
 
 [features]
-default = ["xbox360"]
+default = ["xbox360", "microphone"]
 # Wired Xbox 360 controller (XInput through Windows' built-in xusb22 driver)
 xbox360 = []
+# USB microphone (USB Audio Class 1.0: Windows usbaudio.sys, Linux snd-usb-audio)
+microphone = []
 
 [dependencies]
 log.workspace = true
@@ -28,6 +30,8 @@ windows-sys = { workspace = true, features = [
   # DeviceIoControl with OVERLAPPED, so a stuck attach can time out
   "Win32_System_IO",
   "Win32_System_Threading",
+  # QueryInterruptTime: the bus time usbip-win2 0.9.8.1 reports to class drivers (isochronous start frames)
+  "Win32_System_WindowsProgramming",
   # GetExtendedTcpTable: only the kernel's own connection may import a device
   "Win32_NetworkManagement_IpHelper",
   "Win32_Networking_WinSock",
