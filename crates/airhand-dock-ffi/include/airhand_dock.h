@@ -1,8 +1,9 @@
 /*
  * airhand-dock C API
  *
- * Virtual USB devices served over USB/IP and attached by usbip-win2 (Windows) or vhci-hcd
- * (Linux; without root, devices with a built-in driver are exposed through uinput). Link against airhand_dock.dll (import library airhand_dock.dll.lib) or
+ * Virtual USB devices (an Xbox 360 controller, a microphone) served over USB/IP and attached by
+ * usbip-win2 (Windows) or vhci-hcd (Linux; without root, the controller is exposed through
+ * uinput). Link against airhand_dock.dll (import library airhand_dock.dll.lib) or
  * libairhand_dock.so; or statically against airhand_dock.lib / libairhand_dock.a, which also
  * needs the system libraries listed in the README ("C API").
  *
@@ -183,6 +184,59 @@ AHD_API size_t ahd_x360_busid(const ahd_x360 *pad, char *buf, size_t len);
 
 /* Unplugs the pad and frees the handle. No callback runs after this returns. */
 AHD_API void ahd_x360_unplug(ahd_x360 *pad);
+
+/* ---- Microphone (USB Audio Class 1.0) ---------------------------------------------------- */
+
+/*
+ * A USB microphone: a recording device for every program, through the OS's own audio driver.
+ * Samples written into it wait in a queue that empties in real time, whether or not a program
+ * records (as a real microphone's sound is lost when nobody records), so the latency is what the
+ * writer keeps queued. A dry queue gives silence.
+ */
+typedef struct ahd_mic ahd_mic;
+
+typedef struct ahd_mic_options {
+    uint32_t struct_size;
+    uint32_t sample_rate;  /* 8000-96000, the only rate offered; 0: default (48000) */
+    uint8_t channels;      /* 1 or 2; 0: default (1) */
+    uint8_t reserved[3];
+    uint32_t buffer_ms;    /* queue size, 10-10000 ms; 0: default (200) */
+    const char *product;   /* the name OSes show, NULL for "Virtual Microphone" */
+    const char *serial;    /* USB serial number (ASCII letters and digits), or NULL for none. With one,
+                              Windows recognizes the microphone wherever it is plugged */
+} ahd_mic_options;
+
+typedef struct ahd_mic_status {
+    uint32_t struct_size;
+    uint32_t queued;       /* frames waiting */
+    uint32_t capacity;     /* frames the queue holds */
+    uint8_t streaming;     /* 1 while a program records from the microphone */
+    uint8_t connected;     /* 1 while a host has the device */
+    uint8_t muted;         /* the host's mute control */
+    uint8_t reserved;
+    float volume_db;       /* the host's volume control, -48 to 0 dB (-INFINITY: silenced) */
+} ahd_mic_status;
+
+/* Fills *options with the defaults (struct_size included). */
+AHD_API void ahd_mic_options_init(ahd_mic_options *options);
+
+/* Creates a microphone and plugs it in. options may be NULL. Blocks until the OS has the device. */
+AHD_API int32_t ahd_mic_plug(ahd_dock *dock, const ahd_mic_options *options, ahd_mic **out);
+
+/*
+ * Queues frames of interleaved 16-bit samples (frames * channels values). Returns the frames
+ * taken (fewer than given when the queue is full), or a negative AHD_E_* code.
+ */
+AHD_API int32_t ahd_mic_write(ahd_mic *mic, const int16_t *samples, size_t frames);
+
+/* The queue and what the host does with the microphone. out->struct_size must be set. */
+AHD_API int32_t ahd_mic_get_status(const ahd_mic *mic, ahd_mic_status *out);
+
+/* The USB/IP bus id ("<bus>-<dev>"); same buffer rules as ahd_last_error. */
+AHD_API size_t ahd_mic_busid(const ahd_mic *mic, char *buf, size_t len);
+
+/* Unplugs the microphone and frees the handle. */
+AHD_API void ahd_mic_unplug(ahd_mic *mic);
 
 #ifdef __cplusplus
 }

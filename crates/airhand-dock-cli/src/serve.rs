@@ -2,30 +2,39 @@
 //! spawning `airhand-dock serve`. The full description is in `docs/sidecar.md`.
 //!
 //! Every request line gets exactly one response line (`ok ...` or `err <kind> <message>`), in
-//! order, except `set`, which answers nothing (it is the high-rate command). Events (`event ...`)
-//! may appear between responses at any time. End of input unplugs everything and exits.
+//! order, except `set` and `pcm`, which answer nothing (they are the high-rate commands). Events
+//! (`event ...`) may appear between responses at any time. End of input unplugs everything and
+//! exits.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
+use std::time::Duration;
 
-use airhand_dock::{Buttons, Dock, DockOptions, Error, ErrorKind, GamepadState, Plugged, Xbox360};
+use airhand_dock::{
+    Buttons, Dock, DockOptions, Error, ErrorKind, GamepadState, Microphone, MicrophoneConfig, Plugged, Xbox360,
+};
 
 use crate::args::Args;
 
-/// Version of the line protocol, reported by `hello`.
-const PROTOCOL: u32 = 1;
+/// Version of the line protocol, reported by `hello`. 2 added microphones (`plug mic`, `pcm`).
+const PROTOCOL: u32 = 2;
 
-struct Pad {
-    pad: Xbox360,
+enum Kind {
+    Pad(Xbox360),
+    Mic(Microphone),
+}
+
+struct Device {
+    kind: Kind,
     plugged: Plugged,
 }
 
 struct Sidecar {
     options: DockOptions,
     dock: Option<Dock>,
-    pads: BTreeMap<u32, Pad>,
+    devices: BTreeMap<u32, Device>,
     next_id: u32,
     out: Sender<String>,
 }
@@ -47,7 +56,7 @@ pub(crate) fn run(args: &Args) -> Result<(), Error> {
         .map_err(Error::from)?;
 
     let mut sidecar =
-        Sidecar { options: args.options.clone(), dock: None, pads: BTreeMap::new(), next_id: 1, out: out.clone() };
+        Sidecar { options: args.options.clone(), dock: None, devices: BTreeMap::new(), next_id: 1, out: out.clone() };
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let (reply, quit) = sidecar.handle(line.trim_end_matches('\r'));
@@ -61,7 +70,7 @@ pub(crate) fn run(args: &Args) -> Result<(), Error> {
         }
     }
     // Unplug before the writer goes away, so a final `event output` (motors off) is not lost.
-    sidecar.pads.clear();
+    sidecar.devices.clear();
     drop(sidecar);
     drop(out);
     let _ = writer.join();
@@ -86,6 +95,46 @@ fn int<T: TryFrom<i64>>(s: &str) -> Option<T> {
     T::try_from(v).ok()
 }
 
+/// 16-bit little-endian samples spelled as hexadecimal bytes (`e803` is 1000).
+fn hex_samples(s: &str) -> Option<Vec<i16>> {
+    let b = s.as_bytes();
+    if b.len() % 4 != 0 {
+        return None;
+    }
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    b.chunks_exact(4)
+        .map(|c| {
+            let lo = digit(c[0])? << 4 | digit(c[1])?;
+            let hi = digit(c[2])? << 4 | digit(c[3])?;
+            Some(i16::from_le_bytes([lo, hi]))
+        })
+        .collect()
+}
+
+/// The `key=value` options of `plug mic`; `name=` takes the rest of the line.
+fn mic_config(line: &str) -> Result<MicrophoneConfig, String> {
+    let mut config = MicrophoneConfig::default();
+    let mut rest = line.trim_start();
+    while !rest.is_empty() {
+        if let Some(name) = rest.strip_prefix("name=") {
+            config = config.product(name.trim());
+            break;
+        }
+        let (word, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        rest = after.trim_start();
+        let bad = || format!("bad option {word:?}");
+        let (key, value) = word.split_once('=').ok_or_else(bad)?;
+        config = match key {
+            "rate" => config.sample_rate(int(value).ok_or_else(bad)?),
+            "channels" => config.channels(int(value).ok_or_else(bad)?),
+            "buffer" => config.buffer(Duration::from_millis(int(value).ok_or_else(bad)?)),
+            "serial" => config.serial(value),
+            _ => return Err(bad()),
+        };
+    }
+    Ok(config)
+}
+
 impl Sidecar {
     /// The dock, opened on first use so `hello` and `status` work even when the backend does not.
     fn dock(&mut self) -> Result<&Dock, Error> {
@@ -93,6 +142,10 @@ impl Sidecar {
             self.dock = Some(Dock::with_options(self.options.clone())?);
         }
         Ok(self.dock.as_ref().unwrap())
+    }
+
+    fn device(&self, id: &str) -> Option<&Device> {
+        int::<u32>(id).and_then(|id| self.devices.get(&id))
     }
 
     /// Handles one request: (response, quit).
@@ -111,25 +164,46 @@ impl Sidecar {
                 let text = s.problem.or(s.driver).unwrap_or_default().replace(['\r', '\n'], " ");
                 format!("ok {} {} {text}", s.kind, u8::from(s.available)).trim_end().to_owned()
             }
-            "plug" => self.plug(&args),
-            "set" => {
-                if let Err(message) = self.set(&args) {
+            "plug" => match args.first().copied() {
+                Some("x360") => self.plug_pad(&args[1..]),
+                Some("mic") => {
+                    let options = line.trim_start().strip_prefix("plug").unwrap_or("").trim_start();
+                    self.plug_mic(options.strip_prefix("mic").unwrap_or(""))
+                }
+                Some(kind) => invalid(&format!("unknown device kind {kind:?}")),
+                None => invalid("usage: plug x360 [serial] | plug mic [options]"),
+            },
+            "set" | "pcm" => {
+                let result = if command == "set" { self.set(&args) } else { self.pcm(&args) };
+                if let Err(message) = result {
                     let id = args.first().copied().unwrap_or("-");
                     let _ = self.out.send(format!("event error {id} {} {message}", ErrorKind::InvalidArgument));
                 }
                 return (None, false);
             }
             "get" => match args[..] {
-                [id] => match int::<u32>(id).and_then(|id| self.pads.get(&id)) {
-                    Some(p) => {
-                        let o = p.pad.output();
+                [id] => match self.device(id) {
+                    Some(Device { kind: Kind::Pad(pad), plugged }) => {
+                        let o = pad.output();
                         format!(
                             "ok {} {} {} {} {}",
                             o.large_motor,
                             o.small_motor,
                             o.led,
                             o.player().unwrap_or(0),
-                            u8::from(p.plugged.is_connected())
+                            u8::from(plugged.is_connected())
+                        )
+                    }
+                    Some(Device { kind: Kind::Mic(mic), plugged }) => {
+                        let c = mic.controls();
+                        let volume = if c.volume_db.is_finite() { format!("{}", c.volume_db) } else { "-inf".into() };
+                        format!(
+                            "ok {} {} {} {} {volume} {}",
+                            mic.queued(),
+                            mic.capacity(),
+                            u8::from(mic.is_streaming()),
+                            u8::from(c.muted),
+                            u8::from(plugged.is_connected())
                         )
                     }
                     None => invalid("no such device"),
@@ -137,11 +211,13 @@ impl Sidecar {
                 _ => invalid("usage: get <id>"),
             },
             "unplug" => match args[..] {
-                [id] => match int::<u32>(id).and_then(|id| self.pads.remove(&id)) {
-                    Some(p) => {
+                [id] => match int::<u32>(id).and_then(|id| self.devices.remove(&id)) {
+                    Some(d) => {
                         // An intentional unplug reports no "motors off" event.
-                        p.pad.clear_on_output();
-                        drop(p);
+                        if let Kind::Pad(pad) = &d.kind {
+                            pad.clear_on_output();
+                        }
+                        drop(d);
                         "ok".to_owned()
                     }
                     None => invalid("no such device"),
@@ -154,21 +230,29 @@ impl Sidecar {
         (Some(reply), false)
     }
 
-    fn plug(&mut self, args: &[&str]) -> String {
-        let (kind, serial) = match args {
-            [kind] => (*kind, None),
-            [kind, serial] => (*kind, Some(*serial)),
-            _ => return invalid("usage: plug x360 [serial]"),
+    /// Plugs `kind` and answers `ok <id> <busid> <port> <address>`.
+    fn plug(&mut self, kind: Kind) -> Result<String, Error> {
+        let plugged = match &kind {
+            Kind::Pad(pad) => self.dock()?.plug(pad)?,
+            Kind::Mic(mic) => self.dock()?.plug(mic)?,
         };
-        if kind != "x360" {
-            return invalid(&format!("unknown device kind {kind:?}"));
-        }
-        let pad = match serial {
-            Some(s) if s.len() > 126 || !s.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+        let id = self.next_id;
+        self.next_id += 1;
+        let port = plugged.attached().port.map_or("-".to_owned(), |p| p.to_string());
+        let address = plugged.attached().address.map_or("-".to_owned(), |a| a.to_string());
+        let reply = format!("ok {id} {} {port} {address}", plugged.busid());
+        self.devices.insert(id, Device { kind, plugged });
+        Ok(reply)
+    }
+
+    fn plug_pad(&mut self, args: &[&str]) -> String {
+        let pad = match args {
+            [] => Xbox360::new(),
+            [s] if s.len() > 126 || !s.bytes().all(|b| b.is_ascii_alphanumeric()) => {
                 return invalid("serial must be 1-126 ASCII letters and digits");
             }
-            Some(s) => Xbox360::with_serial(s),
-            None => Xbox360::new(),
+            [s] => Xbox360::with_serial(s),
+            _ => return invalid("usage: plug x360 [serial]"),
         };
         let id = self.next_id;
         let out = self.out.clone();
@@ -181,25 +265,28 @@ impl Sidecar {
                 o.player().unwrap_or(0)
             ));
         });
-        let plugged = match self.dock().and_then(|dock| dock.plug(&pad)) {
-            Ok(p) => p,
-            Err(e) => {
-                pad.clear_on_output();
-                return err(&e);
-            }
+        let callback = pad.clone();
+        self.plug(Kind::Pad(pad)).unwrap_or_else(|e| {
+            callback.clear_on_output();
+            err(&e)
+        })
+    }
+
+    fn plug_mic(&mut self, options: &str) -> String {
+        let config = match mic_config(options) {
+            Ok(c) => c,
+            Err(message) => return invalid(&message),
         };
-        self.next_id += 1;
-        let port = plugged.attached().port.map_or("-".to_owned(), |p| p.to_string());
-        let address = plugged.attached().address.map_or("-".to_owned(), |a| a.to_string());
-        let reply = format!("ok {id} {} {port} {address}", plugged.busid());
-        self.pads.insert(id, Pad { pad, plugged });
-        reply
+        match Microphone::with_config(config) {
+            Ok(mic) => self.plug(Kind::Mic(mic)).unwrap_or_else(|e| err(&e)),
+            Err(e) => err(&e),
+        }
     }
 
     fn set(&self, args: &[&str]) -> Result<(), &'static str> {
         const USAGE: &str = "usage: set <id> <buttons> <lt> <rt> <lx> <ly> <rx> <ry>";
         let [id, buttons, lt, rt, lx, ly, rx, ry] = args else { return Err(USAGE) };
-        let pad = int::<u32>(id).and_then(|id| self.pads.get(&id)).ok_or("no such device")?;
+        let Some(Device { kind: Kind::Pad(pad), .. }) = self.device(id) else { return Err("no such controller") };
         let state = (|| {
             Some(GamepadState {
                 buttons: Buttons(int(buttons)?),
@@ -212,7 +299,22 @@ impl Sidecar {
             })
         })()
         .ok_or(USAGE)?;
-        pad.pad.set_state(&state);
+        pad.set_state(&state);
+        Ok(())
+    }
+
+    fn pcm(&self, args: &[&str]) -> Result<(), &'static str> {
+        const USAGE: &str = "usage: pcm <id> <16-bit little-endian samples in hex>";
+        let [id, hex] = args else { return Err(USAGE) };
+        let Some(Device { kind: Kind::Mic(mic), .. }) = self.device(id) else { return Err("no such microphone") };
+        let samples = hex_samples(hex).ok_or(USAGE)?;
+        let channels = usize::from(mic.config().channels);
+        if samples.len() % channels != 0 {
+            return Err("samples must be whole frames");
+        }
+        if mic.write(&samples) < samples.len() / channels {
+            return Err("the microphone's buffer is full: some samples were dropped");
+        }
         Ok(())
     }
 }
@@ -222,12 +324,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_integers() {
+    fn parses_integers_samples_and_options() {
         assert_eq!(int::<u16>("0x1010"), Some(0x1010));
         assert_eq!(int::<u16>("4096"), Some(4096));
         assert_eq!(int::<i16>("-32768"), Some(-32768));
         assert_eq!(int::<i16>("32768"), None);
         assert_eq!(int::<u8>("x"), None);
+        assert_eq!(hex_samples("e80318fc0080"), Some(vec![1000, -1000, i16::MIN]));
+        assert_eq!(hex_samples(""), Some(vec![]));
+        assert_eq!(hex_samples("e803f"), None);
+        assert_eq!(hex_samples("zz00"), None);
+        let c = mic_config(" rate=16000 channels=2 serial=AB1 name=My  Microphone ").unwrap();
+        assert_eq!(
+            (c.sample_rate, c.channels, c.serial.as_deref(), c.product.as_str()),
+            (16_000, 2, Some("AB1"), "My  Microphone")
+        );
+        assert_eq!(mic_config("").unwrap(), MicrophoneConfig::default());
+        assert!(mic_config("rate=x").is_err());
+        assert!(mic_config("volume=3").is_err());
     }
 
     #[test]
@@ -238,12 +352,12 @@ mod tests {
                 .backend(airhand_dock::BackendKind::Export)
                 .listen("127.0.0.1:0".parse().unwrap()),
             dock: None,
-            pads: BTreeMap::new(),
+            devices: BTreeMap::new(),
             next_id: 1,
             out,
         };
         let mut ask = |line: &str| s.handle(line).0;
-        assert!(ask("hello").unwrap().starts_with(&format!("ok 1 {} export", airhand_dock::VERSION)));
+        assert!(ask("hello").unwrap().starts_with(&format!("ok 2 {} export", airhand_dock::VERSION)));
         assert_eq!(ask("# a comment"), None);
         assert_eq!(ask(""), None);
         let plug = ask("plug x360").unwrap();
@@ -251,14 +365,30 @@ mod tests {
         assert_eq!(ask("set 1 0x1000 0 255 100 -100 0 0"), None);
         assert_eq!(ask("get 1").unwrap(), "ok 0 0 0 0 0");
         assert_eq!(ask("set 9 0 0 0 0 0 0 0"), None);
-        assert!(events.try_recv().unwrap().starts_with("event error 9 invalid-argument no such device"));
+        assert!(events.try_recv().unwrap().starts_with("event error 9 invalid-argument no such controller"));
         assert_eq!(ask("set 1 0 0 0 0 0 0 99999"), None);
         assert!(events.try_recv().unwrap().starts_with("event error 1 invalid-argument usage"));
         assert!(ask("plug mouse").unwrap().starts_with("err invalid-argument"));
         assert!(ask("plug x360 bad-serial!").unwrap().starts_with("err invalid-argument"));
         assert!(ask("get 2").unwrap().starts_with("err invalid-argument no such device"));
+
+        // A microphone: samples in, state out.
+        let plug = ask("plug mic rate=8000 name=Sidecar Mic").unwrap();
+        assert!(plug.starts_with("ok 2 "), "{plug}");
+        assert_eq!(ask("pcm 2 e80318fc"), None);
+        assert!(events.try_recv().is_err(), "no event for a good pcm line");
+        let get = ask("get 2").unwrap();
+        assert!(get.starts_with("ok ") && get.ends_with(" 1600 0 0 0 0"), "{get}");
+        assert_eq!(ask("pcm 1 0000"), None);
+        assert!(events.try_recv().unwrap().starts_with("event error 1 invalid-argument no such microphone"));
+        assert_eq!(ask("pcm 2 e8"), None);
+        assert!(events.try_recv().unwrap().starts_with("event error 2 invalid-argument usage"));
+        assert!(ask("plug mic channels=3").unwrap().starts_with("err invalid-argument microphone"));
+        assert!(ask("plug mic bogus").unwrap().starts_with("err invalid-argument bad option"));
+
         assert_eq!(ask("unplug 1").unwrap(), "ok");
         assert!(ask("unplug 1").unwrap().starts_with("err"));
+        assert_eq!(ask("unplug 2").unwrap(), "ok");
         assert!(ask("frobnicate").unwrap().starts_with("err invalid-argument"));
         assert_eq!(s.handle("quit"), (Some("ok".into()), true));
     }

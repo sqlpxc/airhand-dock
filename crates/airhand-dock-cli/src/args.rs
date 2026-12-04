@@ -5,14 +5,15 @@ use std::time::Duration;
 use airhand_dock::{BackendKind, DockOptions};
 
 pub(crate) const HELP: &str = "\
-airhand-dock: virtual USB devices (an Xbox 360 controller) over USB/IP
+airhand-dock: virtual USB devices (an Xbox 360 controller, a microphone) over USB/IP
 
 USAGE:
     airhand-dock <COMMAND> [OPTIONS]
 
 COMMANDS:
     status     Check whether the backend can be used (exit code 1 if not)
-    demo       Plug an Xbox 360 controller and animate it, to try it in a game or joy.cpl
+    demo       Plug an Xbox 360 controller and animate it, to try it in a game or joy.cpl;
+               with --mic, plug a microphone that plays a tone, to try it in a recorder
     serve      Sidecar mode: drive devices through stdin/stdout (see docs/sidecar.md)
     version    Print the version
     help       Print this help
@@ -25,6 +26,7 @@ OPTIONS:
         --zero-copy           usbip-win2: zero-copy receive mode instead of low latency
         --allow-any-importer  usbip-win2: accept imports that do not come from the kernel
         --seconds <N>         demo: how long to run (default 30)
+        --mic                 demo: a microphone instead of a controller
         --json                status: print JSON
     -v, --verbose             Log to stderr (-vv: more)
 ";
@@ -43,14 +45,21 @@ pub(crate) struct Args {
     pub command: Command,
     pub options: DockOptions,
     pub seconds: u64,
+    pub mic: bool,
     pub json: bool,
     pub verbose: u8,
 }
 
 impl Args {
     pub(crate) fn parse(mut it: impl Iterator<Item = String>) -> Result<Self, String> {
-        let mut args =
-            Self { command: Command::Help, options: DockOptions::default(), seconds: 30, json: false, verbose: 0 };
+        let mut args = Self {
+            command: Command::Help,
+            options: DockOptions::default(),
+            seconds: 30,
+            mic: false,
+            json: false,
+            verbose: 0,
+        };
         let mut command = None;
         while let Some(arg) = it.next() {
             let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
@@ -72,6 +81,7 @@ impl Args {
                     let v = value(&arg)?;
                     args.seconds = v.parse().map_err(|_| format!("{v:?} is not a number of seconds"))?;
                 }
+                "--mic" => args.mic = true,
                 "--zero-copy" => args.options.low_latency = false,
                 "--allow-any-importer" => args.options.restrict_importers = false,
                 "--json" => args.json = true,
@@ -116,6 +126,7 @@ mod tests {
         assert_eq!(a.verbose, 2);
         assert_eq!(parse("").unwrap().command, Command::Help);
         assert_eq!(parse("demo --seconds 5").unwrap().seconds, 5);
+        assert!(parse("demo --mic").unwrap().mic);
         assert!(parse("demo --seconds").is_err());
         assert!(parse("frobnicate").is_err());
         assert!(parse("status -b nope").is_err());
