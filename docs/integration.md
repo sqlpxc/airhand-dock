@@ -4,7 +4,9 @@
 
 Airhand's desktop host already injects keyboard and mouse input. A virtual Xbox 360 controller lets
 the controller side play games that want a gamepad: the phone's (or a real) gamepad input arrives
-over the session and is fed into a pad plugged on the host.
+over the session and is fed into a pad plugged on the host. A virtual microphone lets programs on
+the host (meetings, voice typing) hear the person at the controller: the controller's microphone
+arrives over the session as audio and is written into a microphone plugged on the host.
 
 ## Choosing a binding
 
@@ -19,7 +21,7 @@ For Airhand the crate is the natural fit:
 ```toml
 # client/src-tauri/Cargo.toml
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
-airhand-dock = { git = "https://github.com/sqlpxc/airhand-dock", tag = "v0.2.0" }
+airhand-dock = { git = "https://github.com/sqlpxc/airhand-dock", tag = "v0.3.0" }
 ```
 
 It uses `windows-sys` 0.61 (as Airhand does), `log`, and `libc` on Linux; no async runtime.
@@ -51,6 +53,23 @@ struct Gamepads {
 5. **End of session**: drop the `Plugged` handle (or call `unplug()`). This also happens if the
    session task panics, since it is a destructor.
 
+## The microphone
+
+1. **Device**: `Microphone::with_config(MicrophoneConfig::default().product("Airhand Microphone")
+   .serial(...))`: the product name is what users pick in programs ("Microphone (Airhand
+   Microphone)" on Windows), and a fixed serial makes Windows recognize it on every plug, so a
+   program's choice and the default recording device stick. Use the same dock as the gamepads.
+2. **When to plug**: plugging takes tens of milliseconds, and Windows publishes the recording
+   device about a second later. Programs lose a recording device that is unplugged, so keep it
+   plugged while the controller may still want it (for example from its first "microphone on"
+   until its session ends) and write nothing in between: it is a muted microphone then.
+3. **Audio**: decode the controller's audio to 48 kHz mono and keep a few tens of milliseconds
+   queued (`queued()`, `write()` / `write_f32()`): the queue empties in real time whether or not a
+   program records, so the latency stays what you keep queued, and a dry queue is silence. Write
+   from a thread with its own timing, not from the network task.
+4. **Capability**: the same `Dock::status` as the gamepads; Linux hosts are better served by a
+   PipeWire source (no root needed), so the microphone matters for Windows.
+
 ## Windows notes
 
 - The host runs as SYSTEM in the console session (`airhand.exe --agent`); that works: usbip-win2's
@@ -60,6 +79,9 @@ struct Gamepads {
   offer it, the way the virtual display driver is offered.
 - Each pad appears as "Xbox 360 Controller for Windows" (Windows' inbox `xusb22` driver); games see
   it through XInput, DirectInput, Windows.Gaming.Input, SDL and Steam Input.
+- The microphone binds Windows' inbox `usbaudio.sys`: no driver to install besides usbip-win2, no
+  administrator rights, no exclusive mode and no sound settings to change. Its "Levels" (mute and
+  volume) are the device's own controls, already applied to what programs record.
 
 ## Linux notes
 

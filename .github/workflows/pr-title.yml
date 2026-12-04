@@ -35,6 +35,7 @@ jobs:
             linux
             uinput
             x360
+            mic
             ffi
             cli
             deps

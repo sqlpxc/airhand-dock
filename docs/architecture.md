@@ -12,7 +12,7 @@ crates/airhand-dock/src
 │   └── setup.rs        SETUP packets, request and descriptor constants
 ├── usbip/      USB/IP
 │   ├── proto.rs        Wire format (OP_*, CMD_*/RET_*, device records)
-│   ├── link.rs         One device's connection: answers URBs from a UsbDevice
+│   ├── link.rs         One device's connection: answers URBs from a UsbDevice, paces isochronous ones
 │   ├── server.rs       TCP server: device list, import (admission, busy, unknown bus ids)
 │   └── stream.rs       TCP or socket pair, and waking a blocked reader
 ├── backend/    How a served device reaches the OS
@@ -21,7 +21,8 @@ crates/airhand-dock/src
 │   ├── uinput.rs       Linux without root: a USB host in the process + uinput (xpad's mapping and force feedback)
 │   └── export.rs       Server only
 ├── devices/    Built-in devices (one Cargo feature each)
-│   └── xbox360.rs
+│   ├── xbox360.rs
+│   └── microphone.rs   USB Audio Class 1.0 microphone
 └── dock.rs     Dock / Plugged: slots, bus ids, plug and unplug
 ```
 
@@ -40,8 +41,68 @@ the dock knows backends. Nothing below `devices` knows any device.
   always written whole and an unlink can never race the completion of its victim. A
   `SeqCst` fence pair between "request now pending" and "is anything pending?" lets
   `notify_in` skip the lock entirely when no request waits, without losing a wake-up.
+- **Pacing thread** (one per connection of a device with isochronous endpoints): completes
+  isochronous requests when their frames have passed (see below). Devices without isochronous
+  endpoints have no such thread.
 - Unplugging shuts the stream down. On Windows, where that does not wake a blocked `recv`, the
   reader's pending receive is also cancelled (`CancelIoEx` on its own socket handle).
+
+## Isochronous transfers
+
+A real isochronous endpoint moves one packet per service interval, timed by the bus. A virtual
+device has no bus, so the link keeps the clock:
+
+- **Frame clock**: frames are numbered from the start of the connection, 1 ms at low and full speed,
+  125 µs microframes at high and super speed.
+- **Scheduling** (reader thread): a request of N packets goes on the frames right after the
+  endpoint's previous request ("as soon as possible", as a host controller schedules it), or from the
+  current frame when the endpoint was idle or the host fell behind. Frames the host skipped are lost,
+  as on a real bus: the next packet carries a later frame number.
+- **Completion** (pacing thread, sleeping with a high-resolution timer): when the request's last
+  frame has passed, the device produces its IN packets (`UsbDevice::iso_in`, one call per packet with
+  its frame number) or receives its OUT packets (`iso_out`), and the reply goes out: header, IN data
+  packed without gaps, then the packet descriptors with the request's offsets (Linux `usbip_pad_iso`
+  and usbip-win2's `fill_isoc_data` spread the data back out and check the offsets). Producing the
+  packets only now gives the host the freshest data.
+- **Unlink**: a scheduled request is removed under the same lock as completion, answered
+  `-ECONNRESET`, and never completed. Requests on endpoints that are not isochronous fail packet by
+  packet (`-EPIPE`, every descriptor present), so the stream stays in sync.
+
+usbip-win2 presents every device on a high-speed port and patches full-speed descriptors when
+Windows reads them (isochronous `bInterval` + 3, from frames to microframes), so the period is
+unchanged. `usbaudio.sys` then keeps several requests of ten 1 ms packets in flight; each completes
+10 ms after the previous one.
+
+**Start frames.** The `start_frame` of a reply becomes the URB's `StartFrame`, and class drivers
+compare it with the bus time from `QueryBusTime`: `usbaudio.sys` takes the difference as the age of
+captured audio and timestamps packets with it. usbip-win2's filter substitutes `QueryBusTime`:
+up to 0.9.8.0 and after 0.9.8.1 with a counter starting near 0 (a start frame of 0, as usbipd-win
+sends, works), in 0.9.8.1 with `KeQueryInterruptTime() / 10000` (usbip-win2 issue #200). So the
+usbip-win2 backend reports, for the 0.9.8.1 request layout only, the interrupt time in milliseconds
+of the request's first frame (`QueryInterruptTime`, the same clock); otherwise 0. Measured on
+0.9.8.1: with 0, WASAPI dates captured packets about the machine's uptime in the past (12 hours on
+the test machine), which programs that keep audio and video in sync, or Sound Recorder, cannot use;
+with the interrupt time, 10-21 ms, a real microphone's figure.
+
+## The microphone
+
+A USB Audio Class 1.0 microphone, the simplest kind every class driver binds (Windows
+`usbaudio.sys`, Linux `snd-usb-audio`): full speed; an AudioControl interface with an input terminal
+("microphone"), a feature unit with mute and volume (-48 to 0 dB in 1 dB steps; Windows uses it as
+the endpoint's hardware volume), and a USB streaming output terminal; an AudioStreaming interface
+whose alternate setting 1 streams 16-bit PCM at one rate on isochronous endpoint 0x81, synchronous
+(each frame carries exactly its share of samples: the frame clock is the sample clock).
+
+The program's samples wait in a queue that empties in real time: into packets while the host
+streams, by the clock while it does not (alternate setting 0, or no packets for 100 ms). So a
+recording that starts gets what was written just before, never a backlog, and the latency is what
+the writer keeps queued. Mute and volume are applied as packets are filled.
+
+Windows notes (measured): the endpoint appears about a second after plugging; on the very first
+plug of a new device identity Windows needs a few more seconds to finish setting the endpoint up, and
+a recording opened at once may be garbled (later ones are clean). Windows positions a mono
+microphone front center and gives a mono capture of it at -3 dB, as for any mono USB microphone.
+A serial number keeps the identity (and the user's choice of default device) across plugs.
 
 ## Linux without root (uinput)
 
@@ -79,8 +140,9 @@ answers are plugged out when a dock opens.
 
 1. Write the descriptors (device + full configuration) and build a `DeviceInfo`.
 2. Implement `UsbDevice`: `control` for class / vendor requests the device answers (standard
-   requests are answered by the link), `poll_in` for IN endpoints (return `None` while there is
-   nothing new), `on_out` for OUT endpoints, `on_link` for connection events. All hooks have
+   requests are answered by the link), `poll_in` for interrupt and bulk IN endpoints (return `None`
+   while there is nothing new), `on_out` for their OUT endpoints, `iso_in` / `iso_out` for
+   isochronous endpoints (paced by the link), `on_link` for connection events. All hooks have
    defaults.
 3. Wrap it in a handle type with a typed API (`set_state`-like methods that update the device and
    call `VirtualDevice::notify_in`), implement `Pluggable`, put it behind a Cargo feature.
@@ -91,5 +153,5 @@ answers are plugged out when a dock opens.
 | Device | What it needs |
 |---|---|
 | Keyboard, mouse (HID) | HID class requests (`GET_REPORT`, `SET_IDLE`, `SET_PROTOCOL`, `SET_REPORT` for keyboard LEDs) in `control`; the report descriptor returned for `GET_DESCRIPTOR(0x22)`; boot protocol. The link already serves the HID class descriptor from the configuration. Fits the current link as is |
-| Camera (UVC) | Bulk streaming fits the current link; isochronous streaming (more compatible) needs isochronous transfers in the link |
-| Microphone (UAC) | Isochronous transfers: per-packet descriptors in `RET_SUBMIT`, paced by the host's frame numbers. The wire format already parses packet counts; the link stalls isochronous URBs until a `poll_iso` / `on_iso_out` pair is added to `UsbDevice` (with defaults, so existing devices are unaffected) |
+| Camera (UVC) | Bulk or isochronous streaming, both in the link; payload headers, probe / commit controls |
+| Speaker (UAC) | `iso_out` on the microphone's design, plus feedback (asynchronous) or adaptive pacing |
