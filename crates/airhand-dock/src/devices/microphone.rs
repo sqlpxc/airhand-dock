@@ -152,9 +152,8 @@ impl MicrophoneConfig {
         if self.manufacturer.is_empty() || self.product.is_empty() {
             return bad("the manufacturer and product names must not be empty");
         }
-        if let Some(s) = &self.serial
-            && (s.is_empty() || s.len() > 126 || !s.bytes().all(|b| b.is_ascii_alphanumeric()))
-        {
+        let serial_ok = |s: &str| !s.is_empty() && s.len() <= 126 && s.bytes().all(|b| b.is_ascii_alphanumeric());
+        if !self.serial.as_deref().is_none_or(serial_ok) {
             return bad("the serial must be 1-126 ASCII letters and digits");
         }
         Ok(())
@@ -266,7 +265,8 @@ struct Stream {
     streaming: bool,
     /// When the host last took a packet.
     last_packet: Instant,
-    /// The queue has been drained in real time up to here (while the host does not take packets).
+    /// The queue has been drained up to here: by the clock while the host takes no packets, by
+    /// packets (this is then when the last one was taken) while it does.
     drained_to: Instant,
     /// Frame of the last packet sent in this stream.
     last_frame: Option<u64>,
@@ -303,10 +303,11 @@ impl Stream {
         self.streaming && now.saturating_duration_since(self.last_packet) < STREAM_STALL
     }
 
-    /// Drops what the clock has consumed since `drained_to` while nobody took packets.
+    /// Drops what the clock has consumed since `drained_to` while nobody took packets. A host that
+    /// stopped taking packets without a word stopped at its last one, so the clock takes over from
+    /// there, not from when that was noticed.
     fn settle(&mut self, now: Instant, rate: u32, channels: usize) {
         if self.live(now) {
-            self.drained_to = now;
             return;
         }
         let elapsed = now.saturating_duration_since(self.drained_to);
@@ -459,9 +460,7 @@ impl UsbDevice for Mic {
         let rate = self.config.sample_rate;
         let mut s = self.stream();
         // Frames the host skipped: their sound is gone, as on a real bus.
-        if let Some(last) = s.last_frame
-            && frame > last + 1
-        {
+        if let Some(last) = s.last_frame.filter(|&last| frame > last + 1) {
             let lost = (frames_between(rate, last + 1, frame) as usize).saturating_mul(self.channels);
             let n = lost.min(s.queue.len());
             s.queue.drain(..n);
@@ -730,6 +729,24 @@ mod tests {
         assert!(mic.queued() < before - 8 - 500);
         mic.clear();
         assert_eq!(mic.queued(), 0);
+    }
+
+    #[test]
+    fn a_host_that_stops_reading_lets_the_clock_drain_from_its_last_packet() {
+        let config = MicrophoneConfig::default().sample_rate(8_000).buffer(Duration::from_secs(2));
+        let mic = Microphone::with_config(config).unwrap();
+        let dev = mic.device().device();
+        dev.on_link(LinkEvent::AlternateSetting { interface: AUDIO_STREAMING, alternate: 1 });
+        assert_eq!(mic.write(&[1; 16_000]), 16_000);
+        packet(dev, 0);
+        let last_packet = Instant::now();
+        std::thread::sleep(STREAM_STALL / 2);
+        assert_eq!(mic.queued(), 16_000 - 8, "still streaming: only packets take samples");
+        std::thread::sleep(STREAM_STALL);
+        // Everything since the last packet, not just since the stall was noticed (8 frames per ms).
+        let drained = 16_000 - 8 - mic.queued();
+        let most = (last_packet.elapsed().as_millis() as usize + 1) * 8;
+        assert!((1_200..=most).contains(&drained), "{drained} frames drained, at most {most}");
     }
 
     #[test]

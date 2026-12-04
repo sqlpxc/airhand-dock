@@ -94,9 +94,10 @@ whose alternate setting 1 streams 16-bit PCM at one rate on isochronous endpoint
 (each frame carries exactly its share of samples: the frame clock is the sample clock).
 
 The program's samples wait in a queue that empties in real time: into packets while the host
-streams, by the clock while it does not (alternate setting 0, or no packets for 100 ms). So a
-recording that starts gets what was written just before, never a backlog, and the latency is what
-the writer keeps queued. Mute and volume are applied as packets are filled.
+streams, by the clock while it does not (alternate setting 0, or no packets for 100 ms: then from
+the last packet on). So a recording that starts gets what was written just before, never a
+backlog, and the latency is what the writer keeps queued. Mute and volume are applied as packets
+are filled.
 
 Windows notes (measured): the endpoint appears about a second after plugging; on the very first
 plug of a new device identity Windows needs a few more seconds to finish setting the endpoint up, and
