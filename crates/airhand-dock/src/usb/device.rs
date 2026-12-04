@@ -61,6 +61,10 @@ pub enum LinkEvent {
 /// last frame has passed, and only then are its packets produced or delivered: in real time, with
 /// the freshest data. Frames the host left out (it submitted too late) are skipped: the next packet
 /// then carries a frame number further ahead.
+///
+/// A panic in [`iso_in`](UsbDevice::iso_in) or [`iso_out`](UsbDevice::iso_out) closes the
+/// connection, as one in a hook on the connection's thread does: the host sees the device go away
+/// rather than a stream that stops, and may import it again.
 pub trait UsbDevice: Send + Sync + 'static {
     /// Descriptors and the tables derived from them.
     fn info(&self) -> &DeviceInfo;

@@ -14,7 +14,8 @@
 //! endpoints"): the reader schedules each request on the frames after the endpoint's previous one,
 //! and a pacing thread ([`pace`]) completes it once its last frame has passed, asking the device for
 //! the packets only then. The pacing thread exists only for devices with isochronous endpoints, and
-//! takes the same lock, so unlinks work the same way.
+//! takes the same lock, so unlinks work the same way. It lives exactly as long as the reader: a
+//! device hook that panics on either thread ends the connection, and frees the device for the next.
 
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read, Write};
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use crate::usb::{
     ControlOutcome, EndpointKind, LinkEvent, Recipient, RequestKind, SetupPacket, Speed, UsbDevice, descriptor_type,
-    request,
+    endpoint_slot, request,
 };
 use crate::usbip::proto::{self, Command, Direction, HEADER_LEN, ISO_DESCRIPTOR_LEN, IsoPacket, Submit, errno};
 use crate::usbip::stream::{ReadWaker, Stream};
@@ -34,11 +35,20 @@ use crate::usbip::stream::{ReadWaker, Stream};
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Receive buffer: back-to-back commands are read with one system call.
 const RX_BUFFER: usize = 16 * 1024;
-/// Pending IN requests one connection may hold, and isochronous requests it may have scheduled;
-/// more is a misbehaving host.
+/// Pending IN requests one connection may hold; more is a misbehaving host.
 const MAX_PENDING: usize = 256;
-/// The pacing thread looks at least this often whether the connection is over.
+/// Isochronous requests one connection may have scheduled, and the OUT data they may hold
+/// together; more is a misbehaving host.
+const MAX_ISO_SCHEDULED: usize = 256;
+const MAX_ISO_OUT_DATA: usize = proto::MAX_TRANSFER as usize;
+/// The pacing thread sleeps until the earliest request is due, but looks at least this often
+/// whether the connection is over.
 const PACER_NAP: Duration = Duration::from_millis(20);
+/// With one isochronous endpoint, requests come due in the order they are scheduled, so the
+/// earliest one cannot change while the pacing thread sleeps for it. With several, a request on
+/// another endpoint can come due first: the thread then looks this often, which bounds how late a
+/// request completes.
+const PACER_NAP_SHARED: Duration = Duration::from_millis(1);
 /// The pacing thread fills packets and copies small buffers.
 const PACER_STACK: usize = 256 * 1024;
 
@@ -79,11 +89,29 @@ pub(crate) enum StartFrame {
     /// clients do not look at it.
     #[default]
     Zero = 0,
-    /// The client machine's interrupt time in milliseconds when the request's first packet was
-    /// due: usbip-win2 0.9.8.1 answers `QueryBusTime` with `KeQueryInterruptTime() / 10000`, and a
+    /// The client machine's interrupt time in milliseconds when the request's first frame began:
+    /// usbip-win2 0.9.8.1 answers `QueryBusTime` with `KeQueryInterruptTime() / 10000`, and a
     /// start frame of 0 would make all captured audio look days old (usbip-win2 issue #200).
-    #[cfg_attr(not(windows), allow(dead_code))]
     InterruptTime = 1,
+}
+
+/// The [`StartFrame`] of a server's connections. Its backend sets it, and may only learn the right
+/// one while attaching (which driver release answers), so every completion reads it afresh.
+#[derive(Debug, Default)]
+pub(crate) struct StartFrameSource(AtomicU8);
+
+impl StartFrameSource {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn set(&self, start_frame: StartFrame) {
+        self.0.store(start_frame as u8, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> StartFrame {
+        match self.0.load(Ordering::Relaxed) {
+            1 => StartFrame::InterruptTime,
+            _ => StartFrame::Zero,
+        }
+    }
 }
 
 /// The frame clock of one connection: frame 0 starts when the connection does.
@@ -105,19 +133,94 @@ impl FrameClock {
     }
 }
 
+/// An isochronous request as the host submitted it.
+#[derive(Debug)]
+struct IsoRequest {
+    seqnum: u32,
+    endpoint: u8,
+    /// Frames from one packet to the next: the endpoint's service interval.
+    period: u64,
+    packets: Vec<IsoPacket>,
+    /// OUT: the whole transfer buffer, which `packets` index into. Empty for IN.
+    data: Vec<u8>,
+}
+
 /// A scheduled isochronous request.
 #[derive(Debug)]
 struct IsoUrb {
-    seqnum: u32,
-    endpoint: u8,
-    /// Frame of the first packet, and frames from one packet to the next.
+    req: IsoRequest,
+    /// Frame of the first packet.
     start: u64,
-    period: u64,
     /// When the last packet's frame is over: the request completes then.
     due: Instant,
-    packets: Vec<IsoPacket>,
-    /// OUT: the whole transfer buffer, `packets` index into it.
-    data: Vec<u8>,
+}
+
+/// The isochronous requests of one connection, on its frame clock.
+#[derive(Debug, Default)]
+struct IsoSchedule {
+    /// Set while the connection's pacing thread should run.
+    clock: Option<FrameClock>,
+    /// Scheduled requests, by due time.
+    urbs: Vec<IsoUrb>,
+    /// Per endpoint ([`endpoint_slot`]): the frame after the last one scheduled.
+    next: [Option<u64>; 32],
+    /// OUT bytes `urbs` hold.
+    out_data: usize,
+}
+
+impl IsoSchedule {
+    /// Drops everything scheduled, and starts (`Some`) or stops (`None`) the clock.
+    fn reset(&mut self, clock: Option<FrameClock>) {
+        *self = Self { clock, ..Self::default() };
+    }
+
+    /// Schedules `req` on the frames after its endpoint's previous request (completed, pending or
+    /// unlinked alike), or from the current frame once those have passed (the endpoint is idle, or
+    /// the host fell behind). So one endpoint's requests come due in the order they are scheduled.
+    /// Hands `req` back when it cannot be scheduled: the connection is ending, or the host has too
+    /// much scheduled already.
+    fn schedule(&mut self, req: IsoRequest) -> Result<(), IsoRequest> {
+        let Some(clock) = self.clock else { return Err(req) };
+        if self.urbs.len() >= MAX_ISO_SCHEDULED || self.out_data + req.data.len() > MAX_ISO_OUT_DATA {
+            log::warn!("too many isochronous requests, stalling seqnum {}", req.seqnum);
+            return Err(req);
+        }
+        let now = clock.frame_at(Instant::now());
+        let slot = endpoint_slot(req.endpoint);
+        let start = self.next[slot].filter(|&next| next >= now).unwrap_or(now);
+        let end = start + req.period * req.packets.len() as u64;
+        self.next[slot] = Some(end);
+        self.out_data += req.data.len();
+        let due = clock.start_of(end);
+        let at = self.urbs.partition_point(|u| u.due <= due);
+        self.urbs.insert(at, IsoUrb { req, start, due });
+        Ok(())
+    }
+
+    /// Removes the scheduled request `seqnum`, if it is still there. Its frames stay taken, as
+    /// they would on a bus: the endpoint's next request goes after them (or from the current frame,
+    /// once they have passed).
+    fn unschedule(&mut self, seqnum: u32) -> bool {
+        let Some(at) = self.urbs.iter().position(|u| u.req.seqnum == seqnum) else { return false };
+        self.take(at);
+        true
+    }
+
+    /// When the earliest request is due, if anything is scheduled.
+    fn next_due(&self) -> Option<Instant> {
+        self.urbs.first().map(|u| u.due)
+    }
+
+    /// Takes the earliest request if it is due at `now`.
+    fn take_due(&mut self, now: Instant) -> Option<IsoUrb> {
+        (self.next_due()? <= now).then(|| self.take(0))
+    }
+
+    fn take(&mut self, at: usize) -> IsoUrb {
+        let urb = self.urbs.remove(at);
+        self.out_data -= urb.req.data.len();
+        urb
+    }
 }
 
 /// The reply to an isochronous request that is refused: every packet failed.
@@ -131,19 +234,22 @@ fn iso_error_reply(seqnum: u32, packets: &[IsoPacket]) -> Vec<u8> {
     reply
 }
 
-/// Milliseconds of the machine's interrupt time (what `KeQueryInterruptTime() / 10000` gives a
-/// driver), truncated to 32 bits like a frame number.
+/// The machine's interrupt time at `t` in milliseconds, truncated to 32 bits like a frame number:
+/// what `KeQueryInterruptTime() / 10000` gave a driver then.
 #[cfg(windows)]
-fn interrupt_time_ms() -> u32 {
-    let mut t = 0u64;
+fn interrupt_time_ms_at(t: Instant) -> u32 {
+    let mut now = 0u64;
     // SAFETY: a plain out-parameter call.
-    unsafe { windows_sys::Win32::System::WindowsProgramming::QueryInterruptTime(&mut t) };
-    (t / 10_000) as u32
+    unsafe { windows_sys::Win32::System::WindowsProgramming::QueryInterruptTime(&mut now) };
+    // Both clocks run in real time: carry the distance from `t` over, in 100 ns units.
+    let ago = (Instant::now().saturating_duration_since(t).as_nanos() / 100) as u64;
+    (now.saturating_sub(ago) / 10_000) as u32
 }
 
-/// Index of an endpoint address in per-endpoint tables: OUT 0..15, IN 16..31.
-const fn endpoint_slot(address: u8) -> usize {
-    ((address & 0x0F) | ((address & 0x80) >> 3)) as usize
+/// Only usbip-win2 on Windows reports bus time from the interrupt time.
+#[cfg(not(windows))]
+fn interrupt_time_ms_at(_: Instant) -> u32 {
+    0
 }
 
 #[derive(Default)]
@@ -157,12 +263,7 @@ struct Tx {
     pending: VecDeque<PendingIn>,
     /// Reply buffer for IN completions, grown to the largest request seen and reused.
     buf: Vec<u8>,
-    /// Scheduled isochronous requests, by due time.
-    iso: Vec<IsoUrb>,
-    /// Per endpoint ([`endpoint_slot`]): the frame after the last one scheduled.
-    iso_next: [Option<u64>; 32],
-    /// Set while the connection's pacing thread should run.
-    clock: Option<FrameClock>,
+    iso: IsoSchedule,
 }
 
 impl Tx {
@@ -202,82 +303,43 @@ impl Tx {
         self.pending.len()
     }
 
-    /// Schedules `urb` on the frames after its endpoint's previous request (or from the current
-    /// frame when the endpoint is idle or the host fell behind). Returns the refusal to send instead
-    /// when too much is scheduled already.
-    fn schedule(&mut self, mut urb: IsoUrb, period: u64) -> Result<(), Vec<u8>> {
-        let Some(clock) = self.clock else { return Err(iso_error_reply(urb.seqnum, &urb.packets)) };
-        if self.iso.len() >= MAX_PENDING {
-            log::warn!("too many isochronous requests, stalling seqnum {}", urb.seqnum);
-            return Err(iso_error_reply(urb.seqnum, &urb.packets));
-        }
-        let now = clock.frame_at(Instant::now());
-        let slot = endpoint_slot(urb.endpoint);
-        let start = self.iso_next[slot].filter(|&next| next >= now).unwrap_or(now);
-        let end = start + period * urb.packets.len() as u64;
-        self.iso_next[slot] = Some(end);
-        urb.start = start;
-        urb.period = period;
-        urb.due = clock.start_of(end);
-        let at = self.iso.partition_point(|u| u.due <= urb.due);
-        self.iso.insert(at, urb);
-        Ok(())
-    }
-
-    /// Removes the scheduled request `seqnum`, if it is still there.
-    fn unschedule(&mut self, seqnum: u32) -> bool {
-        let Some(at) = self.iso.iter().position(|u| u.seqnum == seqnum) else { return false };
-        let urb = self.iso.remove(at);
-        // An endpoint left with nothing scheduled starts afresh with its next request.
-        if !self.iso.iter().any(|u| u.endpoint == urb.endpoint) {
-            self.iso_next[endpoint_slot(urb.endpoint)] = None;
-        }
-        true
-    }
-
     /// Completes `urb`, whose last frame has passed: asks the device for its IN packets (or gives
     /// it the OUT packets) and sends the reply.
-    fn complete_iso<D: UsbDevice + ?Sized>(&mut self, dev: &D, mut urb: IsoUrb, start_frame: StartFrame) {
-        let dir_in = urb.endpoint & 0x80 != 0;
-        let data: usize = if dir_in { urb.packets.iter().map(|p| p.length as usize).sum() } else { 0 };
-        let need = HEADER_LEN + data + urb.packets.len() * ISO_DESCRIPTOR_LEN;
+    fn complete_iso<D: UsbDevice + ?Sized>(&mut self, dev: &D, urb: IsoUrb, start_frame: StartFrame) {
+        let IsoUrb { req: IsoRequest { seqnum, endpoint, period, mut packets, data }, start, .. } = urb;
+        let dir_in = endpoint & 0x80 != 0;
+        // No more than the transfer buffer: requests whose packets add up to more are refused.
+        let room: usize = if dir_in { packets.iter().map(|p| p.length as usize).sum() } else { 0 };
+        let need = HEADER_LEN + room + packets.len() * ISO_DESCRIPTOR_LEN;
         if self.buf.len() < need {
             self.buf.resize(need, 0);
         }
         let (mut at, mut total) = (HEADER_LEN, 0usize);
-        for (i, p) in urb.packets.iter_mut().enumerate() {
-            let frame = urb.start + i as u64 * urb.period;
+        for (i, p) in packets.iter_mut().enumerate() {
+            let frame = start + i as u64 * period;
             let len = p.length as usize;
             p.actual_length = if dir_in {
-                let n = dev.iso_in(urb.endpoint, frame, &mut self.buf[at..at + len]).min(len);
+                let n = dev.iso_in(endpoint, frame, &mut self.buf[at..at + len]).min(len);
                 at += n;
                 n as u32
             } else {
                 let from = p.offset as usize;
-                dev.iso_out(urb.endpoint, frame, &urb.data[from..from + len]);
+                dev.iso_out(endpoint, frame, &data[from..from + len]);
                 p.length
             };
             p.status = 0;
             total += p.actual_length as usize;
         }
-        for p in &urb.packets {
+        for p in &packets {
             p.write(&mut self.buf[at..at + ISO_DESCRIPTOR_LEN]);
             at += ISO_DESCRIPTOR_LEN;
         }
-        let start = match start_frame {
+        let start_frame = match start_frame {
             StartFrame::Zero => 0,
-            #[cfg(windows)]
-            StartFrame::InterruptTime => {
-                let elapsed = self.clock.map_or(Duration::ZERO, |c| {
-                    c.frame * (urb.period * urb.packets.len() as u64).min(u64::from(u32::MAX)) as u32
-                });
-                interrupt_time_ms().wrapping_sub(elapsed.as_millis() as u32)
-            }
-            #[cfg(not(windows))]
-            StartFrame::InterruptTime => 0,
+            StartFrame::InterruptTime => self.iso.clock.map_or(0, |c| interrupt_time_ms_at(c.start_of(start))),
         };
-        let n = urb.packets.len() as u32;
-        proto::write_ret_submit_iso(&mut self.buf, urb.seqnum, 0, total as u32, start, n, 0);
+        let n = packets.len() as u32;
+        proto::write_ret_submit_iso(&mut self.buf, seqnum, 0, total as u32, start_frame, n, 0);
         let reply = std::mem::take(&mut self.buf);
         self.send(&reply[..at]);
         self.buf = reply;
@@ -294,8 +356,6 @@ pub(crate) struct Link {
     configuration: AtomicU8,
     /// Wakes the pacing thread: something was scheduled, or the connection ends.
     iso_wake: Condvar,
-    /// [`StartFrame`], as set by the backend.
-    start_frame: AtomicU8,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -312,19 +372,6 @@ impl Link {
         self.configuration.load(Ordering::Acquire)
     }
 
-    /// What isochronous replies report as their start frame (see [`StartFrame`]).
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn set_start_frame(&self, start_frame: StartFrame) {
-        self.start_frame.store(start_frame as u8, Ordering::Relaxed);
-    }
-
-    fn start_frame(&self) -> StartFrame {
-        match self.start_frame.load(Ordering::Relaxed) {
-            1 => StartFrame::InterruptTime,
-            _ => StartFrame::Zero,
-        }
-    }
-
     /// Makes `stream` the device's connection. `None` when another connection holds the device
     /// (the import is then refused as busy).
     pub(crate) fn claim(&self, stream: &Stream) -> io::Result<Option<u64>> {
@@ -337,9 +384,7 @@ impl Link {
         tx.generation += 1;
         tx.stream = Some(writer);
         tx.pending.clear();
-        tx.iso.clear();
-        tx.iso_next = [None; 32];
-        tx.clock = None;
+        tx.iso.reset(None);
         self.pending.store(0, Ordering::SeqCst);
         self.configuration.store(0, Ordering::Release);
         self.connected.store(true, Ordering::Release);
@@ -357,8 +402,7 @@ impl Link {
         }
         tx.waker = None;
         tx.pending.clear();
-        tx.iso.clear();
-        tx.clock = None;
+        tx.iso.reset(None);
         self.iso_wake.notify_all();
         self.pending.store(0, Ordering::SeqCst);
         self.configuration.store(0, Ordering::Release);
@@ -370,7 +414,7 @@ impl Link {
     fn start_pacing(&self, generation: u64, frame: Duration) {
         let mut tx = lock(&self.tx);
         if tx.generation == generation {
-            tx.clock = Some(FrameClock { epoch: Instant::now(), frame });
+            tx.iso.reset(Some(FrameClock { epoch: Instant::now(), frame }));
         }
     }
 
@@ -378,8 +422,7 @@ impl Link {
     fn stop_pacing(&self, generation: u64) {
         let mut tx = lock(&self.tx);
         if tx.generation == generation {
-            tx.clock = None;
-            tx.iso.clear();
+            tx.iso.reset(None);
         }
         self.iso_wake.notify_all();
     }
@@ -436,14 +479,14 @@ impl Link {
         self.pending.store(left, Ordering::Relaxed);
     }
 
-    fn submit_iso(&self, generation: u64, urb: IsoUrb, period: u64) {
+    fn submit_iso(&self, generation: u64, req: IsoRequest) {
         let mut tx = lock(&self.tx);
         if tx.generation != generation {
             return;
         }
-        match tx.schedule(urb, period) {
+        match tx.iso.schedule(req) {
             Ok(()) => self.iso_wake.notify_one(),
-            Err(refusal) => tx.send(&refusal),
+            Err(req) => tx.send(&iso_error_reply(req.seqnum, &req.packets)),
         }
     }
 
@@ -460,7 +503,7 @@ impl Link {
                 self.pending.store(tx.pending.len(), Ordering::Relaxed);
                 -errno::ECONNRESET
             }
-            None if tx.unschedule(victim) => -errno::ECONNRESET,
+            None if tx.iso.unschedule(victim) => -errno::ECONNRESET,
             None => 0,
         };
         let mut h = [0u8; HEADER_LEN];
@@ -481,8 +524,14 @@ impl Link {
 }
 
 /// Serves connection `generation` (from [`Link::claim`]) until the host disconnects or the link
-/// is kicked. Runs on the calling thread.
-pub(crate) fn serve<D: UsbDevice + ?Sized>(core: &Core<D>, stream: Stream, generation: u64) -> io::Result<()> {
+/// is kicked. Runs on the calling thread. `start_frames`: what isochronous replies report as their
+/// start frame (`None`: 0, for clients that do not look at it).
+pub(crate) fn serve<D: UsbDevice + ?Sized>(
+    core: &Core<D>,
+    stream: Stream,
+    generation: u64,
+    start_frames: Option<&StartFrameSource>,
+) -> io::Result<()> {
     /// Releases the link and reports the disconnect even if a device hook panics.
     struct Release<'a, D: UsbDevice + ?Sized>(&'a Core<D>, u64);
     impl<D: UsbDevice + ?Sized> Drop for Release<'_, D> {
@@ -508,48 +557,84 @@ pub(crate) fn serve<D: UsbDevice + ?Sized>(core: &Core<D>, stream: Stream, gener
     core.dev.on_link(LinkEvent::Connected);
     let _release = Release(core, generation);
     core.link.set_waker(generation, waker);
-    if !core.dev.info().has_isochronous() {
-        return connection.run();
-    }
-    core.link.start_pacing(generation, core.dev.info().speed().frame());
+    let info = core.dev.info();
+    let nap = match info.isochronous_endpoints() {
+        0 => return connection.run(),
+        1 => PACER_NAP,
+        _ => PACER_NAP_SHARED,
+    };
+    core.link.start_pacing(generation, info.speed().frame());
     thread::scope(|scope| {
+        // Ends the pacing thread on every way out of the reader, panics included: the scope waits
+        // for the thread before it returns or unwinds.
+        let stop = StopPacing(&core.link, generation);
         let pacer = thread::Builder::new()
             .name("ahd-usbip-iso".into())
             .stack_size(PACER_STACK)
-            .spawn_scoped(scope, || pace(core, generation))?;
+            .spawn_scoped(scope, || pace(core, generation, start_frames, nap))?;
         let result = connection.run();
-        core.link.stop_pacing(generation);
+        drop(stop);
         if pacer.join().is_err() {
-            log::warn!("the isochronous pacing thread panicked");
+            log::warn!("a device hook panicked on the isochronous pacing thread; the connection was closed");
         }
         result
     })
 }
 
+/// Ends the pacing thread of a connection when dropped.
+struct StopPacing<'a>(&'a Link, u64);
+
+impl Drop for StopPacing<'_> {
+    fn drop(&mut self) {
+        self.0.stop_pacing(self.1);
+    }
+}
+
+/// Closes the connection when dropped during a panic: a device hook that panics on the pacing
+/// thread must not leave the host with a stream that silently stops. The reader then ends, and
+/// with it the connection.
+struct KickOnPanic<'a>(&'a Link);
+
+impl Drop for KickOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.kick();
+        }
+    }
+}
+
 /// The pacing thread of connection `generation`: completes isochronous requests when their last
-/// frame has passed, until [`Link::stop_pacing`].
-fn pace<D: UsbDevice + ?Sized>(core: &Core<D>, generation: u64) {
+/// frame has passed, until [`Link::stop_pacing`]. Sleeps at most `nap` at a time.
+fn pace<D: UsbDevice + ?Sized>(
+    core: &Core<D>,
+    generation: u64,
+    start_frames: Option<&StartFrameSource>,
+    nap: Duration,
+) {
     let link = &core.link;
+    // Declared before the lock guard, so that on a panic it runs once the lock is released.
+    let _kick = KickOnPanic(link);
     let mut tx = lock(&link.tx);
     loop {
-        if tx.generation != generation || tx.clock.is_none() {
+        if tx.generation != generation || tx.iso.clock.is_none() {
             return;
         }
-        let Some(due) = tx.iso.first().map(|u| u.due) else {
-            tx = link.iso_wake.wait(tx).unwrap_or_else(PoisonError::into_inner);
-            continue;
-        };
         let now = Instant::now();
-        if due > now {
-            // A plain sleep: high resolution on every platform (a condition variable's timeout is
-            // only as fine as the system timer, 15.6 ms on Windows).
-            drop(tx);
-            thread::sleep((due - now).min(PACER_NAP));
-            tx = lock(&link.tx);
+        if let Some(urb) = tx.iso.take_due(now) {
+            let start_frame = start_frames.map_or(StartFrame::Zero, StartFrameSource::get);
+            tx.complete_iso(&core.dev, urb, start_frame);
             continue;
         }
-        let urb = tx.iso.remove(0);
-        tx.complete_iso(&core.dev, urb, link.start_frame());
+        match tx.iso.next_due() {
+            None => tx = link.iso_wake.wait(tx).unwrap_or_else(PoisonError::into_inner),
+            Some(due) => {
+                // A plain sleep: high resolution on every platform (a condition variable's timeout
+                // is only as fine as the system timer, 15.6 ms on Windows).
+                drop(tx);
+                thread::sleep(due.saturating_duration_since(now).min(nap));
+                tx = lock(&link.tx);
+            }
+        }
     }
 }
 
@@ -629,26 +714,20 @@ impl<D: UsbDevice + ?Sized> Connection<'_, D> {
     }
 
     /// An isochronous request: scheduled on its endpoint, or refused (unknown or not isochronous
-    /// endpoint, packets outside the transfer buffer).
+    /// endpoint, packets outside the transfer buffer or longer than it together, which would also
+    /// make a hostile host's IN reply far larger than its buffer).
     fn submit_iso(&mut self, s: &Submit, packets: Vec<IsoPacket>) {
         let address = s.endpoint_address();
         let endpoint =
             self.core.dev.info().endpoint(address).filter(|e| s.ep != 0 && e.kind == EndpointKind::Isochronous);
-        let fits =
-            packets.iter().all(|p| u64::from(p.offset) + u64::from(p.length) <= u64::from(s.transfer_buffer_length));
+        let room = u64::from(s.transfer_buffer_length);
+        let fits = packets.iter().all(|p| u64::from(p.offset) + u64::from(p.length) <= room)
+            && packets.iter().map(|p| u64::from(p.length)).sum::<u64>() <= room;
         match endpoint {
             Some(e) if fits => {
                 let data = if s.direction == Direction::Out { std::mem::take(&mut self.out) } else { Vec::new() };
-                let urb = IsoUrb {
-                    seqnum: s.seqnum,
-                    endpoint: address,
-                    start: 0,
-                    period: 0,
-                    due: Instant::now(),
-                    packets,
-                    data,
-                };
-                self.core.link.submit_iso(self.generation, urb, e.iso_period());
+                let req = IsoRequest { seqnum: s.seqnum, endpoint: address, period: e.iso_period(), packets, data };
+                self.core.link.submit_iso(self.generation, req);
             }
             _ => {
                 log::debug!("stalling isochronous request {} on endpoint {address:#04x}", s.seqnum);

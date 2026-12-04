@@ -43,7 +43,9 @@ the dock knows backends. Nothing below `devices` knows any device.
   `notify_in` skip the lock entirely when no request waits, without losing a wake-up.
 - **Pacing thread** (one per connection of a device with isochronous endpoints): completes
   isochronous requests when their frames have passed (see below). Devices without isochronous
-  endpoints have no such thread.
+  endpoints have no such thread. It lives exactly as long as the reader: a device hook that panics
+  on either thread closes the connection (the host sees the device go away, not a stream that
+  silently stops), and the device can be imported again.
 - Unplugging shuts the stream down. On Windows, where that does not wake a blocked `recv`, the
   reader's pending receive is also cancelled (`CancelIoEx` on its own socket handle).
 
@@ -58,15 +60,21 @@ device has no bus, so the link keeps the clock:
   endpoint's previous request ("as soon as possible", as a host controller schedules it), or from the
   current frame when the endpoint was idle or the host fell behind. Frames the host skipped are lost,
   as on a real bus: the next packet carries a later frame number.
-- **Completion** (pacing thread, sleeping with a high-resolution timer): when the request's last
-  frame has passed, the device produces its IN packets (`UsbDevice::iso_in`, one call per packet with
-  its frame number) or receives its OUT packets (`iso_out`), and the reply goes out: header, IN data
-  packed without gaps, then the packet descriptors with the request's offsets (Linux `usbip_pad_iso`
-  and usbip-win2's `fill_isoc_data` spread the data back out and check the offsets). Producing the
-  packets only now gives the host the freshest data.
+- **Completion** (pacing thread): when the request's last frame has passed, the device produces its
+  IN packets (`UsbDevice::iso_in`, one call per packet with its frame number) or receives its OUT
+  packets (`iso_out`), and the reply goes out: header, IN data packed without gaps, then the packet
+  descriptors with the request's offsets (Linux `usbip_pad_iso` and usbip-win2's `fill_isoc_data`
+  spread the data back out and check the offsets). Producing the packets only now gives the host
+  the freshest data. The thread sleeps with a high-resolution timer until the earliest request is
+  due; with several isochronous endpoints, where a request on another one can come due first, it
+  looks at least every millisecond.
 - **Unlink**: a scheduled request is removed under the same lock as completion, answered
-  `-ECONNRESET`, and never completed. Requests on endpoints that are not isochronous fail packet by
-  packet (`-EPIPE`, every descriptor present), so the stream stays in sync.
+  `-ECONNRESET`, and never completed. Its frames stay taken, as on a bus, so an endpoint's
+  requests always come due in the order they were scheduled.
+- **Refusals**: requests on endpoints that are not isochronous, or whose packets lie outside the
+  transfer buffer or add up to more than it (overlapping packets would make an IN reply larger than
+  the buffer), fail packet by packet (`-EPIPE`, every descriptor present), so the stream stays in
+  sync. So do requests beyond 256 scheduled, or beyond 16 MiB of OUT data held, per connection.
 
 usbip-win2 presents every device on a high-speed port and patches full-speed descriptors when
 Windows reads them (isochronous `bInterval` + 3, from frames to microframes), so the period is
@@ -78,8 +86,10 @@ compare it with the bus time from `QueryBusTime`: `usbaudio.sys` takes the diffe
 captured audio and timestamps packets with it. usbip-win2's filter substitutes `QueryBusTime`:
 up to 0.9.8.0 and after 0.9.8.1 with a counter starting near 0 (a start frame of 0, as usbipd-win
 sends, works), in 0.9.8.1 with `KeQueryInterruptTime() / 10000` (usbip-win2 issue #200). So the
-usbip-win2 backend reports, for the 0.9.8.1 request layout only, the interrupt time in milliseconds
-of the request's first frame (`QueryInterruptTime`, the same clock); otherwise 0. Measured on
+usbip-win2 backend's server reports, for the 0.9.8.1 request layout only, the interrupt time in
+milliseconds when the request's first frame began (`QueryInterruptTime`, the same clock);
+otherwise 0. The setting belongs to the server, not to a device, since it describes the driver
+that connects to it. Measured on
 0.9.8.1: with 0, WASAPI dates captured packets about the machine's uptime in the past (12 hours on
 the test machine), which programs that keep audio and video in sync, or Sound Recorder, cannot use;
 with the interrupt time, 10-21 ms, a real microphone's figure.

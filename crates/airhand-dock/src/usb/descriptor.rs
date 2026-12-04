@@ -79,8 +79,8 @@ pub struct DeviceInfo {
     alternates: Vec<(u8, u8)>,
 }
 
-/// Index of an endpoint address in the endpoint table: OUT 0..15, IN 16..31.
-const fn endpoint_slot(address: u8) -> usize {
+/// Index of an endpoint address in per-endpoint tables: OUT 0..15, IN 16..31.
+pub(crate) const fn endpoint_slot(address: u8) -> usize {
     ((address & 0x0F) | ((address & 0x80) >> 3)) as usize
 }
 
@@ -227,7 +227,12 @@ impl DeviceInfo {
 
     /// Whether any endpoint is isochronous (the link then paces transfers on a frame clock).
     pub fn has_isochronous(&self) -> bool {
-        self.endpoints.iter().flatten().any(|e| e.kind == EndpointKind::Isochronous)
+        self.isochronous_endpoints() > 0
+    }
+
+    /// How many endpoints are isochronous.
+    pub(crate) fn isochronous_endpoints(&self) -> usize {
+        self.endpoints.iter().flatten().filter(|e| e.kind == EndpointKind::Isochronous).count()
     }
 
     /// Whether the configuration has this alternate setting of this interface.

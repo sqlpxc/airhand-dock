@@ -43,3 +43,13 @@ libc.workspace = true
 
 [lints]
 workspace = true
+
+# The Linux end-to-end tests drive the built-in devices through the kernel's own drivers.
+# (usbip_host.rs gates its tests per feature instead.)
+[[test]]
+name = "vhci_e2e"
+required-features = ["xbox360", "microphone"]
+
+[[test]]
+name = "uinput_e2e"
+required-features = ["xbox360"]
