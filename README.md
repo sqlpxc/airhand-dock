@@ -4,7 +4,8 @@
 A program feeds a virtual device and the operating system sees real hardware, without a driver of
 our own: a virtual wired Xbox 360 controller works in every game, through XInput, DirectInput,
 Windows.Gaming.Input, SDL, Steam Input or Linux evdev; a virtual USB microphone is a recording
-device for every program, through the OS's own audio class driver.
+device for every program, through the OS's own audio class driver. A USB HID keyboard and mouse
+use the system's own input drivers (Rust API).
 
 airhand-dock is the device layer of [Airhand](https://github.com/sqlpxc/airhand) (the host plugs a
 controller and a microphone for the person at the other end), and a standalone library, C API and
@@ -14,7 +15,7 @@ command line tool for any program that needs the same.
 |---|---|---|
 | OS side | [usbip-win2](https://github.com/vadimgrn/usbip-win2) (signed kernel driver) | `vhci-hcd` (in the mainline kernel); without root, `uinput` |
 | Privileges | none | root for vhci-hcd; otherwise access to `/dev/uinput` |
-| Devices | Xbox 360 controller (wired, 045E:028E); microphone (USB Audio Class 1.0) | same (through uinput: the controller only) |
+| Devices | Keyboard and mouse (HID); Xbox 360 controller (wired, 045E:028E); microphone (USB Audio Class 1.0) | same (through uinput: the controller only) |
 
 ## How it works
 
@@ -99,7 +100,7 @@ $ airhand-dock demo --mic            # "airhand-dock Demo Microphone" beeps at 4
 
 ```toml
 [dependencies]
-airhand-dock = { git = "https://github.com/sqlpxc/airhand-dock", tag = "v0.3.0" }
+airhand-dock = { git = "https://github.com/sqlpxc/airhand-dock", tag = "v0.4.0" }
 ```
 
 ```rust
@@ -121,6 +122,32 @@ pad.set_state(&GamepadState {             // same layout as XINPUT_GAMEPAD
 });
 
 drop(plugged);                            // unplugs the pad
+```
+
+The keyboard and mouse (`hid` feature, Rust API only) share one USB slot. Wait for the first
+interrupt read before sending input: methods return `false` until then, so callers can use a
+fallback rather than replay input after enumeration. The example sends real input to the active
+desktop, including a click.
+
+```rust
+use airhand_dock::{Dock, HidKey, KeyboardMouse};
+
+let input = KeyboardMouse::new();
+let plugged = Dock::new()?.plug(&input)?;
+let start = std::time::Instant::now();
+while !input.is_ready() {
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "no HID reader");
+    std::thread::sleep(std::time::Duration::from_millis(10));
+}
+input.key(HidKey::Keyboard(0x04), true); // physical A, host keyboard layout
+input.key(HidKey::Keyboard(0x04), false);
+input.move_relative(10, -10);            // or move_absolute(x, y), 0..=65535
+input.button(1, true);                   // 1..=5: left, right, middle, back, forward
+input.button(1, false);
+input.scroll(0, 120);                    // one detent up
+input.release_all();
+input.wait_idle(std::time::Duration::from_millis(50));
+drop(plugged);
 ```
 
 A microphone: write 16-bit PCM into it and every program can record it. Samples wait in a queue
@@ -187,7 +214,7 @@ language can use it by spawning a process; closing stdin unplugs everything.
 
 ```text
 > hello
-< ok 2 0.3.0 usbip-win2
+< ok 2 0.4.0 usbip-win2
 > plug x360
 < ok 1 1734-1 3 127.0.0.1:47240
 > set 1 0x1000 0 255 0 32767 0 0
@@ -214,7 +241,7 @@ same way. On Windows this works from the host process running as SYSTEM; `Dock::
 
 | Path | Contents |
 |---|---|
-| `crates/airhand-dock` | The library: USB device model (`usb`), USB/IP protocol and link (`usbip`), OS backends (usbip-win2, vhci-hcd, uinput, export), devices (`devices`: Xbox 360 controller, microphone), `Dock` |
+| `crates/airhand-dock` | The library: USB device model (`usb`), USB/IP protocol and link (`usbip`), OS backends (usbip-win2, vhci-hcd, uinput, export), devices (`devices`: HID keyboard and mouse, Xbox 360 controller, microphone), `Dock` |
 | `crates/airhand-dock-ffi` | C ABI: `airhand_dock.{dll,so,lib,a}`, `include/airhand_dock.h` |
 | `crates/airhand-dock-cli` | The `airhand-dock` command: `status`, `demo`, `serve` |
 | `examples/c` | C example, also the C ABI test in CI |
@@ -222,7 +249,7 @@ same way. On Windows this works from the host process running as SYSTEM; `Dock::
 
 ## Adding devices
 
-Keyboards, mice and cameras are planned. A device is an implementation of `usb::UsbDevice`
+A device is an implementation of `usb::UsbDevice`
 (descriptors plus a few hooks, isochronous ones included); the USB/IP link, the backends, the dock
 and the C ABI do not change for it. See [docs/architecture.md](docs/architecture.md#adding-a-device).
 
@@ -240,6 +267,9 @@ and the C ABI do not change for it. See [docs/architecture.md](docs/architecture
 ```bash
 cargo test --workspace                     # unit tests + a USB/IP client over loopback TCP
 cargo clippy --workspace --all-targets -- -D warnings
+
+# Windows with usbip-win2: plug the HID device and wait for interrupt reads (no input sent)
+cargo test -p airhand-dock --test usbip_host windows_polls -- --ignored --nocapture
 
 # Linux, against the real kernel (needs root and vhci-hcd): enumeration, input reports, rumble,
 # unlink, unplug and latency, through both the socket pair and the TCP server path; the microphone

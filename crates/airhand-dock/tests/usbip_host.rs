@@ -290,6 +290,95 @@ fn a_panicking_device_hook_closes_an_isochronous_connection() {
     }
 }
 
+#[cfg(feature = "hid")]
+#[test]
+fn a_usbip_client_sees_ordered_keyboard_and_mouse_input() {
+    use airhand_dock::{HidKey, KeyboardMouse};
+
+    let hid = KeyboardMouse::new();
+    let plugged = dock().plug(&hid).unwrap();
+    let mut s = connect(plugged.attached().address.unwrap());
+    let (status, record) = import(&mut s, &plugged.busid());
+    assert_eq!(status, proto::ST_OK);
+    assert_eq!(&record[306..], &[0, 0, 0, 1, 1, 1]);
+    let mut host = Host { s, seq: 0 };
+    let (_, config) = host.control([0x80, 6, 0, 2, 0, 0, 255, 0], &[]);
+    assert_eq!(&config[14..18], &[3, 0, 0, 0]);
+    assert_eq!(&config[27..], &[7, 5, 0x81, 3, 32, 0, 1]);
+    assert_eq!(host.control([0, 9, 1, 0, 0, 0, 0, 0], &[]).0, 0);
+    let (_, class) = host.control([0x81, 6, 0, 0x21, 0, 0, 9, 0], &[]);
+    assert_eq!(class, config[18..27]);
+    let (_, descriptor) = host.control([0x81, 6, 0, 0x22, 0, 0, class[7], class[8]], &[]);
+    assert_eq!(descriptor.len(), usize::from(u16::from_le_bytes([class[7], class[8]])));
+    assert_eq!(&descriptor[..6], &[5, 1, 9, 6, 0xa1, 1]);
+    assert_eq!(host.control([0x21, 10, 0, 0, 0, 0, 0, 0], &[]).0, 0);
+    assert_eq!(host.control([0x21, 9, 1, 2, 0, 0, 2, 0], &[1, 2]).0, 0);
+    assert_eq!(host.control([0xa1, 1, 1, 2, 0, 0, 2, 0], &[]), (0, vec![1, 2]));
+    assert_eq!(host.control([0x21, 9, 3, 3, 0, 0, 2, 0], &[3, 5]).0, 0);
+    assert_eq!(host.control([0xa1, 1, 3, 3, 0, 0, 2, 0], &[]), (0, vec![3, 5]));
+    assert_eq!(host.control([0x21, 9, 3, 3, 0, 0, 1, 0], &[3]).0, EPIPE);
+
+    // No input before the first interrupt read. A control round trip fences that read.
+    let a = HidKey::Keyboard(4);
+    assert!(!hid.key(a, true));
+    let first = host.submit(1, true, 32, [0; 8], &[]);
+    assert_eq!(host.control([0xa1, 2, 1, 0, 0, 0, 1, 0], &[]), (0, vec![0]));
+    assert!(hid.is_ready());
+    assert!(hid.key(HidKey::Keyboard(0xe1), true));
+    let r = host.reply(true);
+    assert_eq!((r.seqnum, r.status, r.data.len(), &r.data[..2]), (first, 0, 22, &[1, 2][..]));
+    // A whole burst before the next interrupt URB. Down/up must not collapse to the latest state.
+    assert!(hid.key(a, true));
+    assert!(hid.key(a, true));
+    assert!(hid.key(a, false));
+    assert!(hid.key(HidKey::Consumer(0x224), true));
+    assert!(hid.move_absolute(65535, 32768));
+    assert!(hid.button(5, true));
+    assert!(hid.move_relative(-257, 300));
+    assert!(hid.scroll(-60, 20));
+    hid.release_all();
+    let mut next = || {
+        let seq = host.submit(1, true, 32, [0; 8], &[]);
+        let r = host.reply(true);
+        assert_eq!((r.seqnum, r.status), (seq, 0));
+        r.data
+    };
+    assert_eq!(&next()[..3], &[1, 2, 1]);
+    assert_eq!(&next()[..3], &[1, 2, 0]);
+    assert_eq!(&next()[..3], &[2, 0x24, 2]);
+    assert_eq!(next(), [4, 0, 255, 127, 0, 64]);
+    assert_eq!(next(), [3, 16, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(next(), [3, 16, 255, 254, 44, 1, 0, 0, 0, 0]);
+    assert_eq!(next(), [3, 16, 0, 0, 0, 0, 20, 0, 0, 0]);
+    assert_eq!(next(), [3, 16, 0, 0, 0, 0, 0, 0, 196, 255]);
+    for id in [1, 2, 3] {
+        let up = next();
+        assert_eq!(up[0], id);
+        assert!(up[1..].iter().all(|b| *b == 0));
+    }
+    assert!(hid.wait_idle(Duration::ZERO));
+    hid.key(a, true);
+    plugged.unplug();
+    assert!(!hid.is_ready());
+    assert!(hid.wait_idle(Duration::ZERO));
+}
+
+#[cfg(all(windows, feature = "hid"))]
+#[test]
+#[ignore = "plugs an idle HID device through usbip-win2; sends no input"]
+fn windows_polls_the_keyboard_and_mouse() {
+    let hid = airhand_dock::KeyboardMouse::new();
+    let start = Instant::now();
+    let plugged = Dock::new().unwrap().plug(&hid).unwrap();
+    while !hid.is_ready() {
+        assert!(start.elapsed() < Duration::from_secs(15), "no HID interrupt reads");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    println!("Windows started polling after {:?}: {plugged:?}", start.elapsed());
+    plugged.unplug();
+    assert!(!hid.is_ready());
+}
+
 #[cfg(feature = "xbox360")]
 #[test]
 fn a_usbip_client_sees_a_working_xbox_360_pad() {

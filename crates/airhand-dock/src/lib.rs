@@ -28,7 +28,7 @@
 //! * [`usb`]: a device model ([`UsbDevice`]) independent of how the device is transported.
 //! * [`usbip`]: the USB/IP protocol and a link that serves one device's URBs.
 //! * backends (chosen through [`DockOptions`]): attach served devices to the OS.
-//! * [`devices`]: built-in devices. New kinds (keyboard, mouse, camera) are new [`UsbDevice`]
+//! * [`devices`]: built-in devices. New kinds (e.g. a camera) are new [`UsbDevice`]
 //!   implementations; nothing below them changes.
 
 #![warn(missing_debug_implementations)]
@@ -41,6 +41,8 @@ pub mod usb;
 pub mod usbip;
 
 pub use backend::{Attached, BackendKind, BackendStatus};
+#[cfg(feature = "hid")]
+pub use devices::hid::{HidKey, KeyboardMouse};
 #[cfg(feature = "microphone")]
 pub use devices::microphone::{Microphone, MicrophoneConfig, MicrophoneControls};
 #[cfg(feature = "xbox360")]

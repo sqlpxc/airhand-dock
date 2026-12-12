@@ -2,7 +2,7 @@
 
 [← README](../README.md)
 
-Airhand's desktop host already injects keyboard and mouse input. A virtual Xbox 360 controller lets
+Airhand's Windows host can use a virtual HID keyboard and mouse for remote input. A virtual Xbox 360 controller lets
 the controller side play games that want a gamepad: the phone's (or a real) gamepad input arrives
 over the session and is fed into a pad plugged on the host. A virtual microphone lets programs on
 the host (meetings, voice typing) hear the person at the controller: the controller's microphone
@@ -21,7 +21,7 @@ For Airhand the crate is the natural fit:
 ```toml
 # client/src-tauri/Cargo.toml
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
-airhand-dock = { git = "https://github.com/sqlpxc/airhand-dock", tag = "v0.3.0" }
+airhand-dock = { git = "https://github.com/sqlpxc/airhand-dock", tag = "v0.4.0" }
 ```
 
 It uses `windows-sys` 0.61 (as Airhand does), `log`, and `libc` on Linux; no async runtime.
@@ -52,6 +52,21 @@ struct Gamepads {
    controller; it gets all zeros when the game or the OS lets go of the pad.
 5. **End of session**: drop the `Plugged` handle (or call `unplug()`). This also happens if the
    session task panics, since it is a destructor.
+
+## Keyboard and mouse (Rust, since v0.4.0)
+
+- Plug one `KeyboardMouse` on the shared dock after the session handshake is confirmed. Plugging
+  is blocking; start it on a worker and keep the original input path until `is_ready()` (the
+  first interrupt read, not merely a successful import). Only the active console session should
+  use a USB keyboard or mouse; a USB device is not scoped to the calling Windows session.
+- Translate physical key codes into `HidKey::Keyboard` or `HidKey::Consumer` usages. Send button
+  numbers 1–5, signed relative counts, normalized absolute coordinates (0–65535) and wheel deltas
+  (120 per detent). Repeated downs need no new reports: Windows repeats held keys itself.
+- Keep the tagged `SendInput` path for direct text input, multi-monitor absolute positioning and
+  privacy mode, which filters out hardware input. Remember how each key went down so its release
+  reaches the same device even if the preferred path changes.
+- With multiple sessions, release a key only after its last holder lets go. On final disconnect
+  call `release_all()`, give the reader a short `wait_idle()` and drop the plug.
 
 ## The microphone
 
