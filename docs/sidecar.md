@@ -55,7 +55,7 @@ usable (for example to show "install usbip-win2" in a UI).
 
 ```text
 > hello
-< ok 2 0.3.0 usbip-win2
+< ok 2 0.4.0 usbip-win2
 > plug x360
 < ok 1 1734-1 3 127.0.0.1:47240
 < event output 1 0 0 6 1

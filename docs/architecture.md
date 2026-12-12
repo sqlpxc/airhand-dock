@@ -21,6 +21,7 @@ crates/airhand-dock/src
 │   ├── uinput.rs       Linux without root: a USB host in the process + uinput (xpad's mapping and force feedback)
 │   └── export.rs       Server only
 ├── devices/    Built-in devices (one Cargo feature each)
+│   ├── hid.rs          Keyboard, consumer controls and mice
 │   ├── xbox360.rs
 │   └── microphone.rs   USB Audio Class 1.0 microphone
 └── dock.rs     Dock / Plugged: slots, bus ids, plug and unplug
@@ -94,6 +95,22 @@ that connects to it. Measured on
 the test machine), which programs that keep audio and video in sync, or Sound Recorder, cannot use;
 with the interrupt time, 10-21 ms, a real microphone's figure.
 
+## Keyboard and mouse
+
+`KeyboardMouse` is one report-only USB HID interface. Windows creates an input device for each
+of its four top-level collections. Report 1 carries the eight modifiers and a bitmap of keyboard
+usages 0x04–0xa3, 2 carries consumer keys, 3 carries five buttons, signed relative motion, wheel
+and pan, and 4 is an absolute pointer. Only report 3 changes buttons, even during a drag.
+Keyboard LEDs and wheel resolution multipliers are output and feature reports on endpoint zero.
+Each wheel starts at one count per detent (fractions accumulate); the host can select 120.
+
+One interrupt endpoint preserves ordering. The device doesn't accept input until the first read,
+never sends an initial cursor position, and discards its state on reset or disconnect. Unlike a
+pad, it queues changes between reads so a fast tap isn't lost. Only consecutive absolute moves
+coalesce. At the 128-report limit, the queue is replaced with current key and button states so
+an overloaded reader won't miss a release. This interface uses report protocol only, not boot
+protocol; idle rate zero means the host waits for changes.
+
 ## The microphone
 
 A USB Audio Class 1.0 microphone, the simplest kind every class driver binds (Windows
@@ -163,6 +180,5 @@ answers are plugged out when a dock opens.
 
 | Device | What it needs |
 |---|---|
-| Keyboard, mouse (HID) | HID class requests (`GET_REPORT`, `SET_IDLE`, `SET_PROTOCOL`, `SET_REPORT` for keyboard LEDs) in `control`; the report descriptor returned for `GET_DESCRIPTOR(0x22)`; boot protocol. The link already serves the HID class descriptor from the configuration. Fits the current link as is |
 | Camera (UVC) | Bulk or isochronous streaming, both in the link; payload headers, probe / commit controls |
 | Speaker (UAC) | `iso_out` on the microphone's design, plus feedback (asynchronous) or adaptive pacing |
