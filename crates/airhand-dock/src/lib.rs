@@ -3,7 +3,8 @@
 //! Virtual USB devices for remote control: a program feeds a virtual device and the OS sees real
 //! hardware. A wired Xbox 360 controller is read by games through XInput, DirectInput,
 //! Windows.Gaming.Input, SDL or evdev like any other pad; a USB microphone is a recording device
-//! for every program, through the OS's own audio class driver.
+//! for every program. A USB camera makes a video stream available to OBS and other capture
+//! programs through the OS's own video class driver.
 //!
 //! Devices are served over USB/IP and attached by the OS's virtual host controller:
 //! [usbip-win2](https://github.com/vadimgrn/usbip-win2) on Windows (a signed kernel driver, no
@@ -12,6 +13,8 @@
 //! the USB host. All device logic runs in user space.
 //!
 //! ```no_run
+//! # #[cfg(feature = "xbox360")]
+//! # {
 //! use airhand_dock::{Buttons, Dock, GamepadState, Xbox360};
 //!
 //! let dock = Dock::new()?;
@@ -20,6 +23,7 @@
 //! pad.on_output(|out| println!("rumble {} / {}", out.large_motor, out.small_motor));
 //! pad.set_state(&GamepadState { buttons: Buttons::A, ..Default::default() });
 //! drop(plugged); // unplugs the pad
+//! # }
 //! # Ok::<(), airhand_dock::Error>(())
 //! ```
 //!
@@ -28,7 +32,7 @@
 //! * [`usb`]: a device model ([`UsbDevice`]) independent of how the device is transported.
 //! * [`usbip`]: the USB/IP protocol and a link that serves one device's URBs.
 //! * backends (chosen through [`DockOptions`]): attach served devices to the OS.
-//! * [`devices`]: built-in devices. New kinds (e.g. a camera) are new [`UsbDevice`]
+//! * [`devices`]: built-in devices. New kinds are new [`UsbDevice`]
 //!   implementations; nothing below them changes.
 
 #![warn(missing_debug_implementations)]
@@ -41,6 +45,8 @@ pub mod usb;
 pub mod usbip;
 
 pub use backend::{Attached, BackendKind, BackendStatus};
+#[cfg(feature = "camera")]
+pub use devices::camera::{Camera, CameraConfig, VideoFormat};
 #[cfg(feature = "hid")]
 pub use devices::hid::{HidKey, KeyboardMouse};
 #[cfg(feature = "microphone")]

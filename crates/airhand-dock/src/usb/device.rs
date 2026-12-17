@@ -144,6 +144,12 @@ impl<D: UsbDevice> VirtualDevice<D> {
         self.core.link.is_connected()
     }
 
+    /// Snapshot of whether the host has a pending bulk or interrupt IN request on any endpoint.
+    /// Useful to detect demand even when a producer has not submitted its first frame yet.
+    pub fn has_pending_in(&self) -> bool {
+        self.core.link.has_pending_in()
+    }
+
     /// The configuration the host selected (0 while unconfigured or disconnected).
     pub fn configuration(&self) -> u8 {
         self.core.link.configuration()

@@ -1,8 +1,9 @@
-//! `airhand-dock`: backend status, a demo pad or microphone, and the sidecar mode (`serve`) through
+//! `airhand-dock`: backend status, demos, a camera pipe, and the sidecar mode (`serve`) through
 //! which other programs drive virtual devices over stdin/stdout. See `docs/sidecar.md` for the
 //! protocol.
 
 mod args;
+mod camera;
 mod logger;
 mod serve;
 
@@ -32,6 +33,8 @@ fn main() -> ExitCode {
             Ok(ExitCode::SUCCESS)
         }
         Command::Status => Ok(status(&args)),
+        Command::Camera => camera::run(&args, false).map(|()| ExitCode::SUCCESS),
+        Command::Demo if args.demo_camera => camera::run(&args, true).map(|()| ExitCode::SUCCESS),
         Command::Demo if args.mic => demo_mic(&args).map(|()| ExitCode::SUCCESS),
         Command::Demo => demo(&args).map(|()| ExitCode::SUCCESS),
         Command::Serve => serve::run(&args).map(|()| ExitCode::SUCCESS),

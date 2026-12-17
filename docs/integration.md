@@ -21,10 +21,12 @@ For Airhand the crate is the natural fit:
 ```toml
 # client/src-tauri/Cargo.toml
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
-airhand-dock = { git = "https://github.com/sqlpxc/airhand-dock", tag = "v0.4.0" }
+airhand-dock = { git = "https://github.com/sqlpxc/airhand-dock", version = "0.5.0" }
 ```
 
 It uses `windows-sys` 0.61 (as Airhand does), `log`, and `libc` on Linux; no async runtime.
+For local development with sibling checkouts, use
+`airhand-dock = { path = "../../../airhand-dock/crates/airhand-dock" }` from `client/src-tauri`.
 
 ## Lifecycle
 
@@ -90,6 +92,34 @@ struct Gamepads {
    from a thread with its own timing, not from the network task.
 4. **Capability**: the same `Dock::status` as the gamepads; Linux hosts are better served by a
    PipeWire source (no root needed), so the microphone matters for Windows.
+
+## Video in either direction
+
+The **receiving** machine plugs a `Camera`. This is the device layer, not a transport or capture
+API; the application controls authorization, capture, networking and decoding.
+
+| Source | Where to plug | What to submit |
+|---|---|---|
+| Remote desktop | Controller, e.g. `Airhand Screen` in OBS | Tap the decoded frame before window composition. Use `VideoFormat::Nv12` for packed decoder output. |
+| Controller's webcam | Controlled host, e.g. `Airhand Camera` in a call | Pass through individual baseline JPEGs (`Mjpeg`), or decode the session's compressed video on the host and submit NV12. |
+
+1. Get explicit permission before exposing video: a camera is visible to other programs on the
+   receiving machine, not scoped to one session. Windows needs usbip-win2; Linux requires the
+   `VhciHcd` backend, not `Uinput`. Use distinct, stable serials for different sources.
+2. Plug off the network thread. Choose a fixed mode with `CameraConfig::default().size(w, h)
+   .fps(fps).format(format)`. Width and height must be even, 16–4096; fps 1–120. The maximum
+   frame size must fit in 16 MiB and its bitrate in 32 bits. If the source resizes, scale or
+   letterbox upstream, or replug with a new mode. Never send H.264/HEVC packets as MJPEG.
+3. In a video worker, `camera.swap_frame(&mut pixels)?` hands over a `Vec<u8>` and returns a
+   reusable one (possibly empty); `camera.write(&bytes)?` copies borrowed input. With a GPU
+   decoder, skip readback when `!camera.is_streaming()`; when capture starts, supply the latest
+   frame even if the desktop hasn't changed. Remove row padding. NV12 is `w*h` Y bytes then
+   `w*h/2` interleaved UV bytes. YUY2 is `2*w*h` bytes in Y0/U/Y1/V order. Both are BT.709.
+   MJPEG is one complete baseline JPEG up to `max(65536, 2*w*h)` bytes. The dock checks the
+   JPEG envelope and dimensions, not the entropy data; use trusted encoders.
+4. Old waiting frames are replaced, not queued. A stationary screen repeats at the advertised
+   rate. On permission revocation, disconnect or a source change, stop the writer, `clear()` and
+   drop `Plugged`; `clear()` cannot remove a picture already shown by the receiving app.
 
 ## Windows notes
 

@@ -290,6 +290,67 @@ fn a_panicking_device_hook_closes_an_isochronous_connection() {
     }
 }
 
+#[cfg(feature = "camera")]
+#[test]
+fn a_usbip_client_captures_complete_frames_without_a_backlog() {
+    use airhand_dock::{Camera, CameraConfig, VideoFormat};
+
+    let camera = Camera::with_config(CameraConfig::default().format(VideoFormat::Nv12).size(640, 480)).unwrap();
+    let plugged = dock().plug(&camera).unwrap();
+    let mut s = connect(plugged.attached().address.unwrap());
+    let (status, record) = import(&mut s, &plugged.busid());
+    assert_eq!(status, proto::ST_OK);
+    assert_eq!(&record[306..], &[0xef, 2, 1, 1, 1, 2]);
+    let mut host = Host { s, seq: 0 };
+    assert_eq!(host.control([0, 9, 1, 0, 0, 0, 0, 0], &[]).0, 0);
+    let (status, mode) = host.control([0xa1, 0x87, 0, 1, 1, 0, 34, 0], &[]);
+    assert_eq!((status, mode.len()), (0, 34));
+    let mut requested = mode.clone();
+    requested[4..8].fill(0);
+    requested[18..26].fill(0xff);
+    assert_eq!(host.control([0x21, 1, 0, 1, 1, 0, 34, 0], &requested).0, 0);
+    assert_eq!(host.control([0xa1, 0x81, 0, 1, 1, 0, 34, 0], &[]).1, mode);
+    assert_eq!(host.control([0x21, 1, 0, 2, 1, 0, 34, 0], &mode).0, 0);
+    let payload = u32::from_le_bytes(mode[22..26].try_into().unwrap());
+
+    // A read before any image is submitted waits. Unlink it and fence the next read with a
+    // control request, ensuring the first write has to wake the link.
+    let read = host.submit(1, true, payload, [0; 8], &[]);
+    let unlink = host.unlink(read);
+    let r = host.reply(false);
+    assert_eq!((r.seqnum, r.status), (unlink, ECONNRESET));
+    let first = host.submit(1, true, payload, [0; 8], &[]);
+    assert_eq!(host.control([0xa1, 0x86, 0, 1, 1, 0, 1, 0], &[]), (0, vec![3]));
+    assert!(camera.is_streaming());
+    let mut pixels = vec![1; camera.config().max_frame_bytes()];
+    camera.write(&pixels).unwrap();
+    let mut fid = 0;
+    for expected in [1, 4, 4] {
+        let mut got = 0;
+        fid ^= 1;
+        while got < pixels.len() {
+            let seq = if expected == 1 && got == 0 { first } else { host.submit(1, true, payload, [0; 8], &[]) };
+            let r = host.reply(true);
+            assert_eq!((r.seqnum, r.status), (seq, 0));
+            assert!(r.data.len() > 2 && r.data.len() <= payload as usize);
+            got += r.data.len() - 2;
+            let eof = if got == pixels.len() { 2 } else { 0 };
+            assert_eq!(&r.data[..2], &[2, 0x80 | fid | eof]);
+            assert!(r.data[2..].iter().all(|&p| p == expected));
+            if seq == first {
+                // Slow reader: frame 1 must finish intact, frames 2 and 3 must never appear.
+                for i in 2..=4 {
+                    pixels.fill(i);
+                    camera.write(&pixels).unwrap();
+                }
+            }
+        }
+        assert_eq!(got, pixels.len());
+    }
+    assert_eq!(host.control([2, 1, 0, 0, 0x81, 0, 0, 0], &[]).0, 0);
+    assert!(!camera.is_streaming());
+}
+
 #[cfg(feature = "hid")]
 #[test]
 fn a_usbip_client_sees_ordered_keyboard_and_mouse_input() {
@@ -377,6 +438,55 @@ fn windows_polls_the_keyboard_and_mouse() {
     println!("Windows started polling after {:?}: {plugged:?}", start.elapsed());
     plugged.unplug();
     assert!(!hid.is_ready());
+}
+
+#[cfg(all(windows, feature = "camera"))]
+#[test]
+#[ignore = "needs usbip-win2 and ffmpeg; reads only the virtual camera through DirectShow"]
+fn windows_captures_the_camera() {
+    use airhand_dock::{Camera, CameraConfig, VideoFormat};
+    use std::process::{Command, Stdio};
+
+    let camera = Camera::with_config(
+        CameraConfig::default().format(VideoFormat::Nv12).product("airhand-dock E2E Camera").serial("AHDUVC1"),
+    )
+    .unwrap();
+    let plugged = Dock::new().unwrap().plug(&camera).unwrap();
+    let pixels: Vec<_> = (0..camera.config().max_frame_bytes()).map(|i| (i % 251) as u8).collect();
+    camera.write(&pixels).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // PnP publishes the camera asynchronously; retry until DirectShow can open it.
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let mut capture = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-f", "dshow", "-pixel_format", "nv12"])
+            .args(["-i", "video=airhand-dock E2E Camera", "-frames:v", "4", "-c:v", "copy", "-f", "rawvideo", "-"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = capture.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        while capture.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = capture.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let status = capture.wait().unwrap();
+        let bytes = reader.join().unwrap();
+        if status.success() {
+            assert_eq!(bytes.len(), pixels.len() * 4);
+            assert!(bytes.chunks_exact(pixels.len()).all(|frame| frame == pixels), "corrupt DirectShow capture");
+            break;
+        }
+        assert!(Instant::now() < deadline, "DirectShow did not capture the camera");
+    }
+    plugged.unplug();
 }
 
 #[cfg(feature = "xbox360")]

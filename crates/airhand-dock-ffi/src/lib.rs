@@ -10,8 +10,8 @@ use std::ptr;
 use std::time::Duration;
 
 use airhand_dock::{
-    BackendKind, Buttons, Dock, DockOptions, Error, ErrorKind, GamepadState, Microphone, MicrophoneConfig, Plugged,
-    Xbox360,
+    BackendKind, Buttons, Camera, CameraConfig, Dock, DockOptions, Error, ErrorKind, GamepadState, Microphone,
+    MicrophoneConfig, Plugged, VideoFormat, Xbox360,
 };
 
 pub const AHD_API_VERSION: u32 = 1;
@@ -632,3 +632,188 @@ pub unsafe extern "C" fn ahd_mic_unplug(mic: *mut ahd_mic) {
 const _: () = {
     assert!(size_of::<ahd_mic_status>() == 20);
 };
+
+// ---- Camera ------------------------------------------------------------------------------------
+
+#[repr(C)]
+pub struct ahd_camera_options {
+    pub struct_size: u32,
+    pub format: u32,
+    pub width: u16,
+    pub height: u16,
+    pub fps: u32,
+    pub product: *const c_char,
+    pub serial: *const c_char,
+}
+
+#[repr(C)]
+pub struct ahd_camera_status {
+    pub struct_size: u32,
+    pub max_frame_bytes: u32,
+    pub streaming: u8,
+    pub connected: u8,
+    pub reserved: [u8; 2],
+}
+
+const _: () = {
+    assert!(size_of::<ahd_camera_status>() == 12);
+    assert!(size_of::<ahd_camera_options>() == 16 + 2 * size_of::<*const c_char>());
+};
+
+pub struct ahd_camera {
+    camera: Camera,
+    plugged: Plugged,
+    busid: String,
+}
+
+/// # Safety
+/// `options` is null or writable for one `ahd_camera_options`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahd_camera_options_init(options: *mut ahd_camera_options) {
+    if !options.is_null() {
+        let c = CameraConfig::default();
+        let defaults = ahd_camera_options {
+            struct_size: size_of::<ahd_camera_options>() as u32,
+            format: 0,
+            width: c.width,
+            height: c.height,
+            fps: c.fps,
+            product: ptr::null(),
+            serial: ptr::null(),
+        };
+        // SAFETY: the caller supplies writable memory, checked non-null.
+        unsafe { options.write(defaults) };
+    }
+}
+
+/// # Safety
+/// `dock` is live, `options` null or valid (strings null or NUL terminated), `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahd_camera_plug(
+    dock: *mut ahd_dock,
+    options: *const ahd_camera_options,
+    out: *mut *mut ahd_camera,
+) -> i32 {
+    guard(|| {
+        // SAFETY: the caller supplies a live handle or null.
+        let Some(dock) = (unsafe { dock.as_ref() }) else { return invalid("dock is NULL") };
+        if out.is_null() {
+            return invalid("out is NULL");
+        }
+        let mut config = CameraConfig::default();
+        // SAFETY: the caller supplies valid options or null.
+        if let Some(o) = unsafe { options.as_ref() } {
+            if (o.struct_size as usize) < size_of::<ahd_camera_options>() {
+                return invalid("ahd_camera_options.struct_size is too small");
+            }
+            config.format = match o.format {
+                0 => VideoFormat::Mjpeg,
+                1 => VideoFormat::Nv12,
+                2 => VideoFormat::Yuy2,
+                _ => return invalid("unknown camera format"),
+            };
+            if o.width != 0 {
+                config.width = o.width;
+            }
+            if o.height != 0 {
+                config.height = o.height;
+            }
+            if o.fps != 0 {
+                config.fps = o.fps;
+            }
+            // SAFETY: both strings are null or NUL terminated by the caller.
+            match unsafe { (opt_str(o.product, "product"), opt_str(o.serial, "serial")) } {
+                (Ok(product), Ok(serial)) => {
+                    if let Some(name) = product {
+                        config.product = name.into();
+                    }
+                    config.serial = serial.map(str::to_owned);
+                }
+                (Err(e), _) | (_, Err(e)) => return invalid(&e),
+            }
+        }
+        let camera = match Camera::with_config(config) {
+            Ok(c) => c,
+            Err(e) => return fail(&e),
+        };
+        match dock.dock.plug(&camera) {
+            Ok(plugged) => {
+                let busid = plugged.busid();
+                // SAFETY: the caller supplies a writable pointer, checked non-null above.
+                unsafe { *out = Box::into_raw(Box::new(ahd_camera { camera, plugged, busid })) };
+                AHD_OK
+            }
+            Err(e) => fail(&e),
+        }
+    })
+}
+
+/// # Safety
+/// `camera` is live; `data` holds `bytes` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahd_camera_write(camera: *mut ahd_camera, data: *const u8, bytes: usize) -> i32 {
+    guard(|| {
+        // SAFETY: the caller supplies a live handle or null.
+        let Some(c) = (unsafe { camera.as_ref() }) else { return invalid("camera is NULL") };
+        if data.is_null() || bytes == 0 || bytes > c.camera.config().max_frame_bytes() {
+            return invalid("null, empty or oversized camera frame");
+        }
+        // SAFETY: the caller supplies `bytes` readable bytes; the length is bounded above.
+        let frame = unsafe { std::slice::from_raw_parts(data, bytes) };
+        c.camera.write(frame).map_or_else(|e| fail(&e), |()| AHD_OK)
+    })
+}
+
+/// # Safety
+/// `camera` is a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahd_camera_clear(camera: *mut ahd_camera) -> i32 {
+    guard(|| {
+        // SAFETY: the caller supplies a live handle or null.
+        let Some(c) = (unsafe { camera.as_ref() }) else { return invalid("camera is NULL") };
+        c.camera.clear();
+        AHD_OK
+    })
+}
+
+/// # Safety
+/// `camera` is live and `out` valid with `struct_size` set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahd_camera_get_status(camera: *const ahd_camera, out: *mut ahd_camera_status) -> i32 {
+    guard(|| {
+        // SAFETY: the caller supplies valid pointers or null.
+        let (Some(c), Some(out)) = (unsafe { camera.as_ref() }, unsafe { out.as_mut() }) else {
+            return invalid("camera or out is NULL");
+        };
+        if (out.struct_size as usize) < size_of::<ahd_camera_status>() {
+            return invalid("ahd_camera_status.struct_size is too small");
+        }
+        out.max_frame_bytes = c.camera.config().max_frame_bytes() as u32;
+        out.streaming = u8::from(c.camera.is_streaming());
+        out.connected = u8::from(c.plugged.is_connected());
+        out.reserved = [0; 2];
+        AHD_OK
+    })
+}
+
+/// # Safety
+/// `camera` is live; `buf` null or writable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahd_camera_busid(camera: *const ahd_camera, buf: *mut c_char, len: usize) -> usize {
+    // SAFETY: the caller supplies a live handle or null.
+    match unsafe { camera.as_ref() } {
+        // SAFETY: forwarded from the caller.
+        Some(c) => unsafe { copy_out(c.busid.as_bytes(), buf, len) },
+        None => 0,
+    }
+}
+
+/// # Safety
+/// `camera` is null or a handle from `ahd_camera_plug` not used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahd_camera_unplug(camera: *mut ahd_camera) {
+    if !camera.is_null() {
+        // SAFETY: the handle came from Box::into_raw in ahd_camera_plug.
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(camera) })));
+    }
+}
