@@ -89,7 +89,7 @@ fn reply(s: &mut TcpStream, with_data: bool) -> (u32, Vec<u8>) {
 fn drives_a_pad_through_stdin_and_stdout() {
     let mut sidecar = Sidecar::start();
     let hello = sidecar.ask("hello");
-    assert!(hello.starts_with("ok 2 ") && hello.ends_with(" export"), "{hello}");
+    assert!(hello.starts_with("ok 3 ") && hello.ends_with(" export"), "{hello}");
 
     // ok <id> <busid> <port> <address>
     let plug = sidecar.ask("plug x360");
@@ -167,4 +167,46 @@ fn feeds_a_microphone_through_stdin() {
 
     assert_eq!(sidecar.ask("quit"), "ok");
     assert!(sidecar.child.wait().unwrap().success());
+}
+
+#[test]
+fn binary_frames_do_not_interfere_with_commands() {
+    let mut sidecar = Sidecar::start();
+    let plug = sidecar.ask("plug camera format=yuy2 size=160x120 fps=60 serial=S1 name=Sidecar Camera");
+    let fields: Vec<&str> = plug.split(' ').collect();
+    assert_eq!((fields[0], fields[1]), ("ok", "1"), "{plug}");
+    let mut s = import(fields[4], fields[2]);
+    submit(&mut s, 1, 0, false, 0, [0, 9, 1, 0, 0, 0, 0, 0], &[]);
+    reply(&mut s, false);
+    submit(&mut s, 2, 0, true, 34, [0xa1, 0x81, 0, 1, 1, 0, 34, 0], &[]);
+    let (_, mode) = reply(&mut s, true);
+    submit(&mut s, 3, 0, false, 34, [0x21, 1, 0, 2, 1, 0, 34, 0], &mode);
+    reply(&mut s, false);
+    submit(&mut s, 4, 1, true, 65536, [0; 8], &[]);
+
+    for id in [1, 9] {
+        sidecar.send(&format!("frame {id} 5"));
+        sidecar.stdin.write_all(b"quit\n").unwrap();
+        assert!(sidecar.line().starts_with(&format!("event error {id} invalid-argument")));
+    }
+    let frame: Vec<_> = (0..38400).map(|i| i as u8).collect();
+    sidecar.send("frame 1 38400");
+    sidecar.stdin.write_all(&frame).unwrap();
+    let (seq, packet) = reply(&mut s, true);
+    assert_eq!(seq, 4);
+    assert_eq!(&packet[..2], &[2, 0x83]);
+    assert_eq!(packet[2..], frame);
+    assert_eq!(sidecar.ask("get 1"), "ok 1 1");
+    assert_eq!(sidecar.ask("quit"), "ok");
+    assert!(sidecar.child.wait().unwrap().success());
+}
+
+#[test]
+fn broken_binary_framing_closes_the_sidecar() {
+    for bad in ["frame 1 16777217", "frame 1 -1", "frame 1 1024"] {
+        let mut sidecar = Sidecar::start();
+        sidecar.send(bad);
+        drop(sidecar.stdin);
+        assert!(!sidecar.child.wait().unwrap().success());
+    }
 }

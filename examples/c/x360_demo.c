@@ -1,7 +1,7 @@
 /*
  * Plugs a virtual Xbox 360 controller, moves the left stick in a circle and presses A for a few
  * seconds, printing rumble from the host; then plugs a microphone and plays a tone into it for a
- * few seconds. Also the C API smoke test run in CI.
+ * few seconds, then shows a gray video frame. Also the C API smoke test run in CI.
  *
  *   x360_demo            native backend (usbip-win2 / vhci-hcd)
  *   x360_demo export     USB/IP server on 127.0.0.1:0 only (no driver needed)
@@ -131,5 +131,29 @@ int main(int argc, char **argv) {
            mic_status.capacity, mic_status.streaming, mic_status.muted, mic_status.volume_db);
     ahd_mic_unplug(mic);
     printf("unplugged\n");
+
+    /* A camera, fed from packed NV12 just as from a decoder. */
+    if (!check(ahd_dock_open(&options, &dock), "ahd_dock_open")) return 1;
+    ahd_camera_options mode;
+    ahd_camera_options_init(&mode);
+    mode.product = "airhand-dock C Demo Camera";
+    mode.format = AHD_VIDEO_NV12;
+    ahd_camera *camera = NULL;
+    if (!check(ahd_camera_plug(dock, &mode, &camera), "ahd_camera_plug")) return 1;
+    ahd_dock_close(dock);
+    ahd_camera_status video;
+    memset(&video, 0, sizeof video);
+    video.struct_size = sizeof video;
+    if (!check(ahd_camera_get_status(camera, &video), "ahd_camera_get_status")) return 1;
+    static uint8_t gray[1280 * 720 * 3 / 2];
+    if (video.max_frame_bytes != sizeof gray) return 1;
+    memset(gray, 128, sizeof gray);
+    if (ahd_camera_write(camera, gray, sizeof gray - 1) != AHD_E_INVALID_ARGUMENT) return 1;
+    if (!check(ahd_camera_write(camera, gray, sizeof gray), "ahd_camera_write")) return 1;
+    ahd_camera_busid(camera, busid, sizeof busid);
+    printf("plugged a camera as %s\n", busid);
+    if (!export_only) sleep_ms(3000);
+    if (!check(ahd_camera_clear(camera), "ahd_camera_clear")) return 1;
+    ahd_camera_unplug(camera);
     return 0;
 }

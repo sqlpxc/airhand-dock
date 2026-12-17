@@ -7,7 +7,8 @@
 //! descriptors, so a device only implements what is specific to it.
 //!
 //! Built-in devices (such as [`Xbox360`](crate::Xbox360)) are written this way too; the same trait
-//! is how keyboards, mice or cameras get added later, without touching the link or the OS backends. Wrap a custom device in a [`VirtualDevice`] to plug it into a [`Dock`](crate::Dock).
+//! is how other devices get added, without touching the link or the OS backends. Wrap a custom
+//! device in a [`VirtualDevice`] to plug it into a [`Dock`](crate::Dock).
 
 mod descriptor;
 mod device;

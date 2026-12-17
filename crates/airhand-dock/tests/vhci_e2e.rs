@@ -16,6 +16,7 @@
 //! - `through_snd_usb_audio`: the kernel's USB audio driver binds a microphone, ALSA lists it, and
 //!   `arecord` (if installed) records the tone fed into it. Skipped where snd-usb-audio does not
 //!   exist.
+//! - `through_uvcvideo`: bind the camera and, with v4l2-ctl, read its frames through V4L2.
 
 #![cfg(target_os = "linux")]
 
@@ -553,4 +554,53 @@ fn through_snd_usb_audio() {
 
     plugged.unplug();
     assert!(gone(&sysfs), "the kernel still has the microphone after unplugging");
+}
+
+#[cfg(feature = "camera")]
+#[test]
+#[ignore = "needs root and vhci-hcd"]
+fn through_uvcvideo() {
+    use airhand_dock::{Camera, CameraConfig, VideoFormat};
+
+    if !Command::new("modprobe").arg("uvcvideo").status().is_ok_and(|s| s.success()) {
+        println!("skipped: this kernel has no uvcvideo driver");
+        return;
+    }
+    let camera = Camera::with_config(CameraConfig::default().format(VideoFormat::Nv12)).unwrap();
+    let plugged = vhci_dock().plug(&camera).unwrap();
+    let sysfs = wait_for_device("1d6b", "0102");
+    let name = sysfs.file_name().unwrap().to_string_lossy();
+    let nodes = sysfs.join(format!("{name}:1.0/video4linux"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let video = loop {
+        let node = fs::read_dir(&nodes).ok().and_then(|d| {
+            d.flatten().find(|e| fs::read_to_string(e.path().join("index")).is_ok_and(|i| i.trim() == "0"))
+        });
+        if let Some(node) = node {
+            break Path::new("/dev").join(node.file_name());
+        }
+        assert!(Instant::now() < deadline, "no V4L2 capture node for the camera");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(bound_driver(&sysfs, 0).as_deref(), Some("uvcvideo"));
+    assert_eq!(bound_driver(&sysfs, 1).as_deref(), Some("uvcvideo"));
+    println!("camera: {}", video.display());
+    if Command::new("v4l2-ctl").arg("--version").output().is_ok() {
+        // Many UVC payloads, each split over several URBs. The same frame must repeat intact.
+        let pixels: Vec<_> = (0..camera.config().max_frame_bytes()).map(|i| (i % 251) as u8).collect();
+        camera.write(&pixels).unwrap();
+        let out = Command::new("timeout")
+            .args(["10", "v4l2-ctl", "--silent", "-d"])
+            .arg(video)
+            .args(["--stream-mmap=4", "--stream-count=4", "--stream-to=-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "v4l2-ctl {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout.len(), 4 * pixels.len());
+        assert!(out.stdout.chunks_exact(pixels.len()).all(|frame| frame == pixels), "corrupt capture");
+    } else {
+        println!("skipped capture: v4l2-ctl not available");
+    }
+    plugged.unplug();
+    assert!(gone(&sysfs), "the kernel still has the camera after unplugging");
 }

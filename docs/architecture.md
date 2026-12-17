@@ -21,6 +21,7 @@ crates/airhand-dock/src
 │   ├── uinput.rs       Linux without root: a USB host in the process + uinput (xpad's mapping and force feedback)
 │   └── export.rs       Server only
 ├── devices/    Built-in devices (one Cargo feature each)
+│   ├── camera/         USB Video Class 1.1 bulk camera
 │   ├── hid.rs          Keyboard, consumer controls and mice
 │   ├── xbox360.rs
 │   └── microphone.rs   USB Audio Class 1.0 microphone
@@ -132,6 +133,29 @@ a recording opened at once may be garbled (later ones are clean). Windows positi
 microphone front center and gives a mono capture of it at -3 dB, as for any mono USB microphone.
 A serial number keeps the identity (and the user's choice of default device) across plugs.
 
+## Camera
+
+A high-speed UVC 1.1 function groups VideoControl and VideoStreaming with an IAD. The VC graph is
+camera terminal → processing unit (no image controls) → USB streaming terminal. The single VS
+alternate setting has a bulk IN endpoint. PROBE always returns the one mode configured at plug
+time; COMMIT selects it. `CLEAR_FEATURE(ENDPOINT_HALT)` stops the bulk stream. Reset, unconfigure
+and disconnect also discard pixels. No custom class driver: Windows binds `usbvideo.sys`, Linux
+`uvcvideo`.
+
+Bulk avoids the bandwidth limit and per-microframe scheduling of isochronous endpoints on a
+virtual bus. Each payload carries at most 64 KiB including a two-byte UVC header. FID toggles per
+frame; EOF marks its last payload. A payload can span several USB reads: the header is emitted
+only once, and a short payload ending exactly on a read boundary needs a zero-length terminator.
+
+The producer and host share two buffers, not a FIFO. The current image stays intact while being
+transferred; a write replaces only the next one. The host takes the newest at the frame boundary
+or repeats the current image. While frames arrive, a half-frame timing window follows the source
+around the nominal cadence so small phase differences don't cause alternating repeats and skips.
+On a still image the clock runs periodically. A worker sleeps until both a read and an image are waiting,
+then notifies the link when the next frame is due. The host drains the rest at bulk speed.
+No socket writes on the producer thread, no pixel conversion, no periodic wakeups without a
+reader. The last producer handle stops and joins the worker.
+
 ## Linux without root (uinput)
 
 vhci-hcd's `attach` file is root's. When it can't be used, `BackendKind::Auto` picks the uinput
@@ -180,5 +204,4 @@ answers are plugged out when a dock opens.
 
 | Device | What it needs |
 |---|---|
-| Camera (UVC) | Bulk or isochronous streaming, both in the link; payload headers, probe / commit controls |
 | Speaker (UAC) | `iso_out` on the microphone's design, plus feedback (asynchronous) or adaptive pacing |

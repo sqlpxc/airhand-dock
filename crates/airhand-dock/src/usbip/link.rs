@@ -368,6 +368,10 @@ impl Link {
         self.connected.load(Ordering::Acquire)
     }
 
+    pub(crate) fn has_pending_in(&self) -> bool {
+        self.pending.load(Ordering::Relaxed) != 0
+    }
+
     pub(crate) fn configuration(&self) -> u8 {
         self.configuration.load(Ordering::Acquire)
     }
@@ -452,7 +456,7 @@ impl Link {
         // Pairs with the fence in `submit_in`: either this load sees the new pending request, or
         // the reader's poll of the device sees the data written before this call.
         fence(Ordering::SeqCst);
-        if self.pending.load(Ordering::Relaxed) == 0 {
+        if !self.has_pending_in() {
             return;
         }
         let mut tx = lock(&self.tx);

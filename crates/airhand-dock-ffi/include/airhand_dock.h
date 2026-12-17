@@ -1,7 +1,7 @@
 /*
  * airhand-dock C API
  *
- * Virtual USB devices (an Xbox 360 controller, a microphone) served over USB/IP and attached by
+ * Virtual USB devices (an Xbox 360 controller, a microphone, a camera) over USB/IP, attached by
  * usbip-win2 (Windows) or vhci-hcd (Linux; without root, the controller is exposed through
  * uinput). Link against airhand_dock.dll (import library airhand_dock.dll.lib) or
  * libairhand_dock.so; or statically against airhand_dock.lib / libairhand_dock.a, which also
@@ -237,6 +237,50 @@ AHD_API size_t ahd_mic_busid(const ahd_mic *mic, char *buf, size_t len);
 
 /* Unplugs the microphone and frees the handle. */
 AHD_API void ahd_mic_unplug(ahd_mic *mic);
+
+/* ---- Camera (USB Video Class 1.1) -------------------------------------------------------- */
+
+#define AHD_VIDEO_MJPEG 0  /* one standalone baseline JPEG per frame */
+#define AHD_VIDEO_NV12  1  /* packed Y plane followed by interleaved UV, 4:2:0 */
+#define AHD_VIDEO_YUY2  2  /* Y0 U Y1 V, 4:2:2 */
+
+typedef struct ahd_camera ahd_camera;
+
+typedef struct ahd_camera_options {
+    uint32_t struct_size;
+    uint32_t format;       /* AHD_VIDEO_* */
+    uint16_t width;        /* even dimensions; zero selects the default (1280 x 720) */
+    uint16_t height;
+    uint32_t fps;          /* 0: default (30) */
+    const char *product;   /* NULL: "Virtual Camera" */
+    const char *serial;    /* NULL: none. Use a distinct ASCII alphanumeric serial per camera */
+} ahd_camera_options;
+
+typedef struct ahd_camera_status {
+    uint32_t struct_size;
+    uint32_t max_frame_bytes; /* exact length for NV12 and YUY2; upper bound for MJPEG */
+    uint8_t streaming;        /* 1 while the host is requesting video */
+    uint8_t connected;        /* 1 while a host has the device */
+    uint8_t reserved[2];
+} ahd_camera_status;
+
+/* Initialize the default 720p30 MJPEG mode. Each plug advertises exactly one mode. */
+AHD_API void ahd_camera_options_init(ahd_camera_options *options);
+AHD_API int32_t ahd_camera_plug(ahd_dock *dock, const ahd_camera_options *options, ahd_camera **out);
+
+/*
+ * Submit a complete frame. The caller may reuse data on return. Replaces any waiting frame;
+ * never blocks on USB I/O. The last frame repeats while the host captures.
+ */
+AHD_API int32_t ahd_camera_write(ahd_camera *camera, const uint8_t *data, size_t bytes);
+
+/* Forget current and waiting frames. Unplug when a session ends. */
+AHD_API int32_t ahd_camera_clear(ahd_camera *camera);
+
+/* out->struct_size must be set. */
+AHD_API int32_t ahd_camera_get_status(const ahd_camera *camera, ahd_camera_status *out);
+AHD_API size_t ahd_camera_busid(const ahd_camera *camera, char *buf, size_t len);
+AHD_API void ahd_camera_unplug(ahd_camera *camera);
 
 #ifdef __cplusplus
 }

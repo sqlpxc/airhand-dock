@@ -5,6 +5,8 @@
 //! [`Xbox360`](xbox360::Xbox360)), and implement [`Pluggable`](crate::usb::Pluggable) for the
 //! handle. The link, the OS backends and the C ABI need no changes beyond exposing the new type.
 
+#[cfg(feature = "camera")]
+pub mod camera;
 #[cfg(feature = "hid")]
 pub mod hid;
 #[cfg(feature = "microphone")]

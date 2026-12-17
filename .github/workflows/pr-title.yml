@@ -36,6 +36,7 @@ jobs:
             uinput
             x360
             mic
+            camera
             ffi
             cli
             deps

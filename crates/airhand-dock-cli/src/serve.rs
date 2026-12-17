@@ -2,7 +2,7 @@
 //! spawning `airhand-dock serve`. The full description is in `docs/sidecar.md`.
 //!
 //! Every request line gets exactly one response line (`ok ...` or `err <kind> <message>`), in
-//! order, except `set` and `pcm`, which answer nothing (they are the high-rate commands). Events
+//! order, except `set`, `pcm` and `frame`, which answer nothing (they are the high-rate commands). Events
 //! (`event ...`) may appear between responses at any time. End of input unplugs everything and
 //! exits.
 
@@ -13,17 +13,19 @@ use std::thread;
 use std::time::Duration;
 
 use airhand_dock::{
-    Buttons, Dock, DockOptions, Error, ErrorKind, GamepadState, Microphone, MicrophoneConfig, Plugged, Xbox360,
+    Buttons, Camera, CameraConfig, Dock, DockOptions, Error, ErrorKind, GamepadState, Microphone, MicrophoneConfig,
+    Plugged, Xbox360,
 };
 
-use crate::args::Args;
+use crate::args::{Args, camera_option};
 
-/// Version of the line protocol, reported by `hello`. 2 added microphones (`plug mic`, `pcm`).
-const PROTOCOL: u32 = 2;
+/// Version 2 added microphones. Version 3 adds cameras and length-delimited binary `frame` data.
+const PROTOCOL: u32 = 3;
 
 enum Kind {
     Pad(Xbox360),
     Mic(Microphone),
+    Camera(Camera),
 }
 
 struct Device {
@@ -57,24 +59,13 @@ pub(crate) fn run(args: &Args) -> Result<(), Error> {
 
     let mut sidecar =
         Sidecar { options: args.options.clone(), dock: None, devices: BTreeMap::new(), next_id: 1, out: out.clone() };
-    for line in io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        let (reply, quit) = sidecar.handle(line.trim_end_matches('\r'));
-        if let Some(reply) = reply {
-            if out.send(reply).is_err() {
-                break;
-            }
-        }
-        if quit {
-            break;
-        }
-    }
+    let result = sidecar.read_requests(io::stdin().lock());
     // Unplug before the writer goes away, so a final `event output` (motors off) is not lost.
     sidecar.devices.clear();
     drop(sidecar);
     drop(out);
     let _ = writer.join();
-    Ok(())
+    result.map_err(Error::from)
 }
 
 /// `e` as a response line: the message on one line.
@@ -111,31 +102,78 @@ fn hex_samples(s: &str) -> Option<Vec<i16>> {
         .collect()
 }
 
-/// The `key=value` options of `plug mic`; `name=` takes the rest of the line.
-fn mic_config(line: &str) -> Result<MicrophoneConfig, String> {
-    let mut config = MicrophoneConfig::default();
+/// The `key=value` options of `plug mic` and `plug camera`; `name=` takes the rest of the line.
+fn options(line: &str, mut set: impl FnMut(&str, &str) -> Result<(), String>) -> Result<(), String> {
     let mut rest = line.trim_start();
     while !rest.is_empty() {
         if let Some(name) = rest.strip_prefix("name=") {
-            config = config.product(name.trim());
-            break;
+            return set("name", name.trim());
         }
         let (word, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         rest = after.trim_start();
-        let bad = || format!("bad option {word:?}");
-        let (key, value) = word.split_once('=').ok_or_else(bad)?;
-        config = match key {
-            "rate" => config.sample_rate(int(value).ok_or_else(bad)?),
-            "channels" => config.channels(int(value).ok_or_else(bad)?),
-            "buffer" => config.buffer(Duration::from_millis(int(value).ok_or_else(bad)?)),
-            "serial" => config.serial(value),
-            _ => return Err(bad()),
-        };
+        let (key, value) = word.split_once('=').ok_or_else(|| format!("bad option {word:?}"))?;
+        set(key, value)?;
     }
+    Ok(())
+}
+
+fn mic_config(line: &str) -> Result<MicrophoneConfig, String> {
+    let mut config = MicrophoneConfig::default();
+    options(line, |key, value| {
+        let bad = || format!("bad option {key}={value:?}");
+        match key {
+            "rate" => config.sample_rate = int(value).ok_or_else(bad)?,
+            "channels" => config.channels = int(value).ok_or_else(bad)?,
+            "buffer" => config.buffer = Duration::from_millis(int(value).ok_or_else(bad)?),
+            "serial" => config.serial = Some(value.into()),
+            "name" => config.product = value.into(),
+            _ => return Err(bad()),
+        }
+        Ok(())
+    })?;
     Ok(config)
 }
 
 impl Sidecar {
+    fn read_requests(&mut self, mut input: impl BufRead) -> io::Result<()> {
+        let mut line = String::new();
+        let mut frame = Vec::new();
+        loop {
+            line.clear();
+            if input.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            let line = line.trim_end_matches(['\r', '\n']);
+            let mut words = line.split_ascii_whitespace();
+            if words.next() == Some("frame") {
+                // A lost boundary is fatal: never interpret pixel bytes as commands. With a
+                // valid length consume the body even on a bad id or format, then resume.
+                let bad = || io::Error::new(io::ErrorKind::InvalidData, "expected frame <id> <bytes>, up to 16 MiB");
+                let id = words.next().ok_or_else(bad)?;
+                let n = words.next().and_then(int::<usize>).ok_or_else(bad)?;
+                if n > CameraConfig::MAX_FRAME_BYTES || words.next().is_some() {
+                    return Err(bad());
+                }
+                frame.resize(n, 0);
+                input.read_exact(&mut frame)?;
+                let error = match self.device(id) {
+                    Some(Device { kind: Kind::Camera(camera), .. }) => {
+                        camera.swap_frame(&mut frame).err().map(|e| e.to_string())
+                    }
+                    _ => Some("no such camera".into()),
+                };
+                if let Some(message) = error {
+                    let _ = self.out.send(format!("event error {id} {} {message}", ErrorKind::InvalidArgument));
+                }
+                continue;
+            }
+            let (reply, quit) = self.handle(line);
+            if reply.is_some_and(|r| self.out.send(r).is_err()) || quit {
+                return Ok(());
+            }
+        }
+    }
+
     /// The dock, opened on first use so `hello` and `status` work even when the backend does not.
     fn dock(&mut self) -> Result<&Dock, Error> {
         if self.dock.is_none() {
@@ -166,12 +204,23 @@ impl Sidecar {
             }
             "plug" => match args.first().copied() {
                 Some("x360") => self.plug_pad(&args[1..]),
-                Some("mic") => {
-                    let options = line.trim_start().strip_prefix("plug").unwrap_or("").trim_start();
-                    self.plug_mic(options.strip_prefix("mic").unwrap_or(""))
+                Some(kind @ ("mic" | "camera")) => {
+                    let rest = line.trim_start()["plug".len()..].trim_start();
+                    let opts = &rest[kind.len()..];
+                    if kind == "mic" {
+                        self.plug_mic(opts)
+                    } else {
+                        let mut config = CameraConfig::default();
+                        match options(opts, |key, value| camera_option(&mut config, key, value)) {
+                            Ok(()) => Camera::with_config(config)
+                                .and_then(|camera| self.plug(Kind::Camera(camera)))
+                                .unwrap_or_else(|e| err(&e)),
+                            Err(message) => invalid(&message),
+                        }
+                    }
                 }
                 Some(kind) => invalid(&format!("unknown device kind {kind:?}")),
-                None => invalid("usage: plug x360 [serial] | plug mic [options]"),
+                None => invalid("usage: plug x360 [serial] | plug mic [options] | plug camera [options]"),
             },
             "set" | "pcm" => {
                 let result = if command == "set" { self.set(&args) } else { self.pcm(&args) };
@@ -206,6 +255,9 @@ impl Sidecar {
                             u8::from(plugged.is_connected())
                         )
                     }
+                    Some(Device { kind: Kind::Camera(camera), plugged }) => {
+                        format!("ok {} {}", u8::from(camera.is_streaming()), u8::from(plugged.is_connected()))
+                    }
                     None => invalid("no such device"),
                 },
                 _ => invalid("usage: get <id>"),
@@ -235,6 +287,7 @@ impl Sidecar {
         let plugged = match &kind {
             Kind::Pad(pad) => self.dock()?.plug(pad)?,
             Kind::Mic(mic) => self.dock()?.plug(mic)?,
+            Kind::Camera(camera) => self.dock()?.plug(camera)?,
         };
         let id = self.next_id;
         self.next_id += 1;
@@ -357,7 +410,7 @@ mod tests {
             out,
         };
         let mut ask = |line: &str| s.handle(line).0;
-        assert!(ask("hello").unwrap().starts_with(&format!("ok 2 {} export", airhand_dock::VERSION)));
+        assert!(ask("hello").unwrap().starts_with(&format!("ok 3 {} export", airhand_dock::VERSION)));
         assert_eq!(ask("# a comment"), None);
         assert_eq!(ask(""), None);
         let plug = ask("plug x360").unwrap();
